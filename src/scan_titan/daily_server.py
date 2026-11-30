@@ -20,13 +20,20 @@ def create_server(report: Path, decisions_file: Path | None = None):
         def log_message(self, *_):
             pass
 
-        def respond(self, status, body, ctype="application/json; charset=utf-8"):
+        def respond(self, status, body, ctype="application/json; charset=utf-8", sandbox=False):
             if isinstance(body, str):
                 body = body.encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "DENY")
+            if sandbox:
+                # Evidence and auxiliary reports may contain target-controlled
+                # markup. A sandboxed document gets an opaque origin, so it can
+                # neither read the triage token from "/" nor POST decisions.
+                self.send_header("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -50,7 +57,8 @@ def create_server(report: Path, decisions_file: Path | None = None):
             if not candidate.is_relative_to(report.parent) or not candidate.is_file() or candidate.suffix.lower() not in {".json", ".txt", ".png", ".jpg", ".html"}:
                 return self.respond(404, '{}')
             import mimetypes
-            self.respond(200, candidate.read_bytes(), mimetypes.guess_type(candidate.name)[0] or "application/octet-stream")
+            self.respond(200, candidate.read_bytes(), mimetypes.guess_type(candidate.name)[0] or "application/octet-stream",
+                         sandbox=True)
 
         def do_POST(self):
             origin = f"http://127.0.0.1:{self.server.server_port}"
