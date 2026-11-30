@@ -261,7 +261,7 @@ class VersionAuditor:
         self.catalog = catalog
 
     async def run(self, ctx: Any) -> list[Any]:
-        from modules.common import Finding, run_bounded
+        from modules.common import Finding, run_bounded, version_replay
 
         observations = list(getattr(ctx.http, 'version_observations', []))
         for key in ('whatweb_technologies', 'wappy_technologies', 'component_observations'):
@@ -333,7 +333,7 @@ class VersionAuditor:
                     impact=('Sin actualizaciones de seguridad del proyecto original.' if eol else
                             'La version observada coincide con un rango afectado publicado. El impacto depende de la configuracion y del aviso citado.'),
                     remediation=f'Actualizar {product} a {issue["fixed"]}; comprobar aviso y parches del proveedor. {issue["reference"]}',
-                    manual_command=f'{"curl.exe" if os.name == "nt" else "curl"} -k -i --max-time 20 "{items[0]["url"]}"',
+                    manual_command=version_replay(items[0]['url'], '-i'),
                 ))
                 seen[key] = findings[-1]
         ctx.heartbeat(self.name, f'{len(inventory)} componentes con version; base local con {len(self.catalog.data["sources"])} fuentes', len(inventory), len(findings))
@@ -346,7 +346,7 @@ class VersionAuditor:
 
     def _advisory_summary(self, ctx: Any, product: str, version: str,
                           items: list[dict[str, str]], advisories: list[dict[str, Any]]) -> Any:
-        from modules.common import Finding
+        from modules.common import Finding, version_replay
 
         ordered = sorted(advisories, key=lambda issue: (self.SEVERITY_RANK.get(issue['severity'], 5), issue['id']))
         counts: dict[str, int] = {}
@@ -379,7 +379,7 @@ class VersionAuditor:
                     'los modulos habilitados, la configuracion y los parches del distribuidor.'),
             remediation=(f'Actualizar {product} a la ultima version corregida del proveedor y confirmar parches '
                          f'del distribuidor. {" ".join(references[:2])}'),
-            manual_command=f'{"curl.exe" if os.name == "nt" else "curl"} -k -I --max-time 20 "{items[0]["url"]}"',
+            manual_command=version_replay(items[0]['url'], '-I'),
         )
 
 

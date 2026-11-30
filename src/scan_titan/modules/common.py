@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import random
 import re
+import shlex
 import time
 import unicodedata
 import urllib.parse
@@ -706,17 +708,58 @@ def html_title(body: str) -> str:
     return re.sub(r"\s+", " ", match.group(1)).strip().lower() if match else ""
 
 
+# PowerShell's tokenizer treats typographic quotes as quote characters, so a
+# target-controlled URL containing U+201D could close the string and inject
+# commands into the replay the analyst pastes. Escape every variant.
+PS_DOUBLE_QUOTES = ('"', "“", "”", "„")
+PS_SINGLE_QUOTES = ("'", "‘", "’", "‚", "‛")
+# Control characters never belong in a replay; NUL and line breaks could split
+# the pasted command or truncate it in older consoles.
+_PS_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\r\n]")
+_HTTP_METHOD = re.compile(r"[A-Z]{1,16}")
+
+
+def _ps_clean(value: Any) -> str:
+    return _PS_CONTROL.sub(lambda m: "%{:02X}".format(ord(m.group())), str(value or ""))
+
+
 def powershell_quote(value: Any) -> str:
-    text = str(value or "")
-    text = text.replace("`", "``").replace("$", "`$").replace('"', '`"')
+    """Expandable PowerShell string with every special character escaped."""
+    text = _ps_clean(value).replace("`", "``").replace("$", "`$")
+    for quote in PS_DOUBLE_QUOTES:
+        text = text.replace(quote, "`" + quote)
     return f'"{text}"'
+
+
+def powershell_literal(value: Any) -> str:
+    """Verbatim (single-quoted) PowerShell string; no expansion at all."""
+    text = _ps_clean(value)
+    for quote in PS_SINGLE_QUOTES:
+        text = text.replace(quote, quote + quote)
+    return f"'{text}'"
+
+
+def safe_http_method(method: Any) -> str:
+    value = str(method or "GET").strip().upper()
+    return value if _HTTP_METHOD.fullmatch(value) else "GET"
+
+
+def version_replay(url: Any, flag: str = "-i") -> str:
+    """curl replay for a component URL discovered on the target (untrusted)."""
+    binary = "curl.exe" if os.name == "nt" else "curl"
+    quote = powershell_quote if os.name == "nt" else posix_quote
+    return f"{binary} -k {flag if flag in {'-i', '-I'} else '-i'} --max-time 20 -- {quote(url)}"
+
+
+def posix_quote(value: Any) -> str:
+    return shlex.quote(_ps_clean(value))
 
 
 def build_manual_command(finding: Any) -> str:
     url = str(getattr(finding, "url", "") or "").strip()
     target = str(getattr(finding, "target", "") or "").strip()
     endpoint = str(getattr(finding, "endpoint", "") or "").strip()
-    method = str(getattr(finding, "method", "") or "GET").upper()
+    method = safe_http_method(getattr(finding, "method", ""))
     param = str(getattr(finding, "param", "") or "").strip()
     payload = str(getattr(finding, "payload", "") or "").strip()
     title = str(getattr(finding, "title", "") or "")
@@ -871,13 +914,18 @@ def build_manual_command(finding: Any) -> str:
         request_url = _url_with_replaced_param(url, param, payload)
     command_parts.append(powershell_quote(request_url))
 
+    # --data and --data-urlencode read a local file when the value starts with
+    # "@" (or the name contains "@"): a hostile form field name could make the
+    # replay upload the analyst's files to the target. --data-raw never does.
     if method not in {"GET", "HEAD"} and payload:
         if "json" in haystack or payload.lstrip().startswith(("{", "[")):
-            command_parts.extend(["-H", powershell_quote("Content-Type: application/json"), "--data", powershell_quote(payload)])
+            command_parts.extend(["-H", powershell_quote("Content-Type: application/json"), "--data-raw", powershell_quote(payload)])
         elif param:
-            command_parts.extend(["--data-urlencode", powershell_quote(f"{param}={payload}")])
+            body = urllib.parse.urlencode({param: payload})
+            command_parts.extend(["-H", powershell_quote("Content-Type: application/x-www-form-urlencoded"),
+                                  "--data-raw", powershell_quote(body)])
         else:
-            command_parts.extend(["--data", powershell_quote(payload)])
+            command_parts.extend(["--data-raw", powershell_quote(payload)])
     return " ".join(command_parts)
 
 

@@ -16,6 +16,7 @@ from bs4 import BeautifulSoup, Comment
 
 from finding_triage import injection_family
 from .adaptive_guard import AdaptiveResponseGuard
+from .common import powershell_literal
 
 
 VALIDATION_VERSION = "differential-v1"
@@ -123,19 +124,20 @@ def replay_command(requests: dict[str, str], expected: str, proof: str = "") -> 
     (literal match) or the first body lines, and the total time, so control
     and probe can be compared directly in the console.
     """
-    def quote(s):
-        return "'" + str(s).replace("'", "''") + "'"
+    quote = powershell_literal
     lines = [f"# Scan Titan: reproducir {expected}. Comparar la salida de control y prueba."]
     for label, url in requests.items():
         if label.endswith("_url"):
             label = label[:-4]
         label = re.sub(r"[^a-z0-9_]", "_", label.lower())
-        show = (f"$l | Select-String -SimpleMatch {quote(proof)} | Select-Object -First 5; " if proof
+        # -ExpandProperty Line: pwsh 7 renders MatchInfo objects as empty lines
+        # when output is redirected; plain strings print the same in 5.1 and 7.
+        show = (f"$l | Select-String -SimpleMatch {quote(proof)} | Select-Object -First 5 -ExpandProperty Line; " if proof
                 else "$l | Select-Object -First 25; ")
         lines.append(
             f"Write-Host '[{label}]'; "
             f"$l = @(curl.exe -k -sS -i --max-time 30 -w 'ST_TIME=%{{time_total}}s' -- {quote(url)} 2>&1); "
-            f"$l[0]; {show}$l | Select-String -SimpleMatch 'ST_TIME='")
+            f"$l[0]; {show}$l | Select-String -SimpleMatch 'ST_TIME=' | Select-Object -ExpandProperty Line")
     return "\n".join(lines)
 
 
