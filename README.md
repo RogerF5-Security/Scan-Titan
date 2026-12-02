@@ -30,7 +30,7 @@ targets.txt ─► 1. Preparación ─► 2. Reconocimiento ─► 3. Superficie
 | Etapa | Qué ocurre |
 | --- | --- |
 | 1. Preparación | Valida la configuración YAML, las dependencias y las herramientas, y comprueba si el objetivo responde por HTTP. Si no hay web, continúan las pruebas de infraestructura. |
-| 2. Reconocimiento | Nmap identifica servicios y versiones, WhatWeb las tecnologías y wafw00f el perímetro. Subfinder, Katana y httpx amplían hosts y rutas. Del JavaScript se extraen endpoints y librerías. Las versiones se cruzan con un [catálogo local de avisos y fin de soporte](docs/VERSION_INTELLIGENCE.md). |
+| 2. Reconocimiento | Nmap identifica servicios y versiones, WhatWeb las tecnologías y wafw00f el perímetro. Subfinder, Katana y httpx amplían hosts y rutas. Del JavaScript se extraen endpoints y librerías. Las versiones se cruzan con un [catálogo local de avisos y fin de soporte](docs/VERSION_INTELLIGENCE.md) (ver [Versiones vulnerables](#versiones-vulnerables)). |
 | 3. Superficie | El descubrimiento de rutas empieza por las de mayor valor: `.git`, `.env`, backups, actuator, logs y paneles. Un oráculo soft-404 compara cada respuesta con rutas aleatorias del mismo directorio y extensión. ffuf recibe solo las entradas aún no probadas. |
 | 4. Pruebas | Los módulos son asíncronos y cada uno tiene su presupuesto y su timeout. Nuclei usa cinco perfiles: vulnerabilidades, conservador, CVE, servicios de red y DAST. ZAP aporta spider, AJAX spider y escaneo activo. |
 | 5. Validación | Cada inyección se repite con una petición de control y otra de prueba, de forma independiente y dos veces. XSS escala a payloads según el contexto de la reflexión. Command injection exige dos resultados aritméticos distintos. |
@@ -47,6 +47,22 @@ Por defecto se procesan dos objetivos a la vez, con un límite global de 20 peti
 - **Identidad estable:** el mismo fallo descrito en español e inglés, o encontrado en URLs distintas del mismo servicio, queda en un solo registro. Las cookies se identifican por servicio y nombre.
 
 El laboratorio [`tools/vuln_lab.py`](docs/LAB_VALIDATION.md) levanta en `127.0.0.1` una aplicación con vulnerabilidades conocidas, controles negativos y señuelos. Ejecuta el pipeline completo y comprueba que cada comando de verificación reproduce su prueba. Sirve para detectar regresiones entre versiones; un resultado perfecto en el laboratorio no garantiza la misma cobertura en aplicaciones reales. Más criterios en [DAST_PRECISION.md](docs/DAST_PRECISION.md).
+
+## Versiones vulnerables
+
+Scan Titan detecta la versión de librerías y frameworks a partir de lo que el objetivo sirve y la cruza con una base local de avisos. La base se actualiza cada 7 días y funciona sin conexión.
+
+| Dónde se detecta | Ejemplo |
+| --- | --- |
+| Contenido del JavaScript (patrones de RetireJS) | Chunk principal de Next.js con `version="13.4.1"` |
+| Hash exacto del archivo | `jquery.min.js` idéntico a la versión 3.4.1 publicada |
+| Source maps del mismo origen | `node_modules/.pnpm/next@13.4.1/...` o el código embebido |
+| Lockfiles publicados | `package-lock.json` sin dependencias de desarrollo |
+| Cabeceras, banners y WhatWeb | `Server: Apache/2.4.49`, `X-Powered-By: PHP/7.4.3` |
+
+- **Fuentes de avisos:** RetireJS (librerías JS), avisos oficiales de PHP y Apache httpd, fin de soporte de endoflife.date y el catálogo CISA KEV de vulnerabilidades explotadas activamente.
+- **Precisión:** el nombre del archivo solo es una pista. Las versiones de pre-lanzamiento no se comparan con rangos. Una coincidencia de versión se limita a Medium, o a High si algún CVE está en CISA KEV, porque no demuestra la ruta vulnerable.
+- **Verificación:** el comando del hallazgo imprime el fragmento exacto con la versión o el SHA-1 del archivo.
 
 ## Daily Report
 
@@ -75,6 +91,43 @@ El laboratorio [`tools/vuln_lab.py`](docs/LAB_VALIDATION.md) levanta en `127.0.0
 - Las reglas de calidad se aplican también a los reportes antiguos.
 
 Ejecuta `Abrir_Daily.cmd` o `python main.py --daily-live` para guardar los descartes del analista y que el motor los aplique en los siguientes escaneos.
+
+## Wallpapers
+
+Fondos de pantalla de Scan Titan para escritorio y móvil, generados desde el logo, la consola y las gráficas del motor (datos ficticios, `*.example.test`).
+
+| Escritorio 4K | Móvil |
+| --- | --- |
+| [![Wallpaper de escritorio](assets/wallpapers/ScanTitan_PC_1920x1080.png)](assets/wallpapers/ScanTitan_PC_3840x2160.png) | [![Wallpaper móvil](assets/wallpapers/ScanTitan_Movil_1290x2796.png)](assets/wallpapers/ScanTitan_Movil_1290x2796.png) |
+
+Resoluciones: [3840×2160](assets/wallpapers/ScanTitan_PC_3840x2160.png) · [2560×1440](assets/wallpapers/ScanTitan_PC_2560x1440.png) · [1920×1080](assets/wallpapers/ScanTitan_PC_1920x1080.png) · [1290×2796 (móvil)](assets/wallpapers/ScanTitan_Movil_1290x2796.png). Fuente HTML/SVG editable en `assets/wallpapers/_source/` (`python assets/wallpapers/_source/render.py`).
+
+## Reprueba de hallazgos (retest)
+
+Después de corregir, reprueba solo los hallazgos afectados, sin repetir el escaneo completo y sin credenciales:
+
+```text
+python main.py --retest STV-67CFCAE3B195,STV-1A2B3C4D5E6F
+python main.py --retest target=shop.example.com
+python main.py --retest all --dry-run
+```
+
+| Resultado | Significado |
+| --- | --- |
+| `PERSISTE` | La prueba se reproduce: sigue vigente y se actualiza la última detección |
+| `CORREGIDO` | El objetivo respondió y la prueba ya no aparece: pasa a «ya no visto» |
+| `INCONCLUSO` | La reprueba no puede decidir (otra respuesta, cookie no emitida, familia sin reprueba determinista); el estado no cambia |
+| `SIN_RESPUESTA` | El objetivo no respondió; el estado no cambia |
+
+Hay reprueba determinista para:
+
+- Cabeceras y cookies.
+- CORS y redirección abierta.
+- XSS validado.
+- Archivos expuestos: `.git`, `.env`, backups, logs y listados.
+- Versiones de componentes.
+
+Para el resto (SQLi, LFI, SSTI, TLS, hallazgos de Nmap, Nuclei o ZAP) el resultado es `INCONCLUSO`: nunca se cierra un hallazgo sin una prueba concluyente. Cada reprueba guarda `audit_reports/retest_<fecha>.json` y regenera el Daily.
 
 ## Comandos de verificación
 
@@ -133,7 +186,8 @@ Una vez definidos los objetivos, el escaneo se ejecuta sin confirmaciones intera
 | `python main.py --profile safe` | Perfil de política (`safe`, `balanced`, `precision`, `daily`, `deep`, `zero-touch`) |
 | `python main.py --skip-external` | Solo módulos propios, sin motores externos |
 | `python main.py --monitor` | Monitor independiente de solo lectura |
-| `python main.py --dashboard` | Regenerar el Daily desde los reportes existentes |
+| `python main.py --dashboard` | Regenerar el Daily y las exportaciones desde los reportes existentes |
+| `python main.py --retest <IDs\|all\|target=...>` | Reprobar hallazgos concretos tras una corrección |
 | `python main.py --health-check` | Comprobar estructura, dependencias y herramientas |
 | `python main.py --verbose-startup` | Mostrar detalles de arranque y conteos reales de wordlists |
 | `python main.py --help` | Todas las opciones |
@@ -162,7 +216,13 @@ Por defecto se escriben en `audit_reports/`:
 | `Formal_Audit_Report_Latest.html` | Informe formal con portada, alcance y detalle |
 | `Recon_Matrix.xlsx` | Inventario de reconocimiento y lista raw de rutas `200`/`403` por objetivo |
 | `External_Tools_Observability.html` | Estado, duración y evidencia de cada herramienta externa |
+| `Scan_Titan_Findings.xlsx` | Excel con resumen por objetivo, hallazgos y una hoja «Por validar» separada |
+| `Scan_Titan_Findings.sarif` | SARIF 2.1.0 para GitHub Code Scanning, Azure DevOps u otras plataformas |
+| `Scan_Titan_Findings_DefectDojo.json` | Formato «Generic Findings Import» de DefectDojo |
+| `retest_<fecha>.json` | Resultado de cada reprueba |
 | `external reports/` | Salidas crudas de ZAP, wafw00f, Nuclei y Nmap (`reporting.external_reports_dir`) |
+
+SARIF y DefectDojo solo incluyen vulnerabilidades con prueba; lo que está «Por validar» no genera tickets. Los descartes del analista se excluyen de todas las exportaciones.
 
 Los reportes, sesiones y evidencias permanecen locales y están excluidos de Git. Una instalación puede sobrescribir la configuración en `config/config.local.yaml`, que Git ignora. El archivo versionado `targets/targets.txt` solo debe contener ejemplos comentados.
 
