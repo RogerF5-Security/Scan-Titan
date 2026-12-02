@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>Scan Titan — Móvil</title>
+<link rel="stylesheet" href="base.css">
+<style>
+ body{width:430px;height:932px;--cx:50%;--cy:43%}
+ .gridwall{background-size:22px 22px}
+ .floor{background-size:40px 40px;height:42%}
+ .hexcol{font-size:8px;line-height:10px}
+ .logo{width:290px;left:70px;top:258px}
+ .title{position:absolute;left:0;right:0;top:568px;text-align:center;font-size:58px;letter-spacing:8px;line-height:1}
+ .sub{position:absolute;left:0;right:0;top:632px;text-align:center;font-size:9px;letter-spacing:.28em}
+ .term{font-size:9.6px;line-height:1.5;padding:7px 10px}
+ .ph{font-size:8.5px;padding:7px 10px 6px}
+ .panel::before{width:36px}
+ .hud{font-size:8px}
+ .mk{display:flex;justify-content:space-between;padding:8px 12px 4px}
+ .mk .v{font-family:Bahnschrift,sans-serif;font-weight:700;font-size:20px;color:#fff;text-shadow:0 0 10px rgba(255,43,43,.6);text-align:center}
+ .mk .l{font-size:7px;letter-spacing:.16em;color:var(--dim);text-transform:uppercase;text-align:center}
+ .sevstrip{display:flex;height:6px;margin:6px 12px 0;gap:2px}
+ .sevstrip i{display:block;height:100%;box-shadow:0 0 6px currentColor}
+ .sevlbl{display:flex;justify-content:space-between;margin:5px 12px 0;font-size:7.5px;letter-spacing:.08em}
+ #rings,#circ{position:absolute;left:0;top:0}
+</style></head>
+<body>
+<div class="layer glow"></div>
+<div class="layer gridwall"></div>
+<div class="layer" style="overflow:hidden"><div class="floor"></div></div>
+<div class="hexcol" id="hexL" style="left:6px;width:150px"></div>
+<div class="hexcol" id="hexR" style="right:6px;width:150px;text-align:right"></div>
+<svg id="circ" width="430" height="932"></svg>
+<svg id="rings" width="430" height="932"></svg>
+<img class="logo" src="logo.png" alt="">
+
+<!-- Zona superior libre para el reloj de bloqueo; solo una línea HUD discreta -->
+<div class="hud" style="left:0;right:0;top:178px;text-align:center;letter-spacing:.3em"><b>■</b> RF5 // OPS CONSOLE <b>·</b> v22.6.1 <b>■</b></div>
+
+<div class="title">SCAN <b>TITAN</b></div>
+<div class="sub">recon <i>▸</i> prueba <i>▸</i> valida <i>▸</i> reporta</div>
+
+<div class="panel" style="left:16px;right:16px;top:660px;height:138px">
+ <div class="ph"><span>▌ terminal :: main.py</span><span>rf5@titan</span></div>
+ <div class="term"><span class="c-r">└─$</span> <span class="c-w">python main.py -t portal.example.test</span>
+<span class="c-g">[+]</span> Recon      <span class="c-d">nmap -sV ▸</span> <span class="c-w">14</span> <span class="c-d">servicios</span>
+<span class="c-g">[+]</span> Superficie <span class="c-d">soft-404 ▸</span> <span class="c-w">1,284</span> <span class="c-d">rutas</span>
+<span class="c-y">[»]</span> Pruebas    <span class="c-r">████████</span><span class="c-d">░░</span> <span class="c-w">28</span> <span class="c-d">módulos</span>
+<span class="bad" style="background:var(--crit);font-size:8.5px">CRIT</span> <span class="c-s">STV-67CFCAE3B195</span> <span class="c-w">.git/config</span>
+<span class="bad" style="background:var(--high);font-size:8.5px">HIGH</span> <span class="c-s">STV-1A2B3C4D5E6F</span> <span class="c-w">SQLi</span>
+<span class="c-g">[✓]</span> Validación <span class="c-g">reproducido 2/2</span> <span class="cursor" style="width:6px;height:10px"></span></div>
+</div>
+
+<div class="panel" style="left:16px;right:16px;top:808px;height:66px">
+ <div class="mk">
+  <div><div class="v">62</div><div class="l">hallazgos</div></div>
+  <div><div class="v" style="color:#3dff9a">41</div><div class="l">validados</div></div>
+  <div><div class="v" style="color:var(--med)">21</div><div class="l">por validar</div></div>
+  <div><div class="v" style="color:var(--cyan)">11.3</div><div class="l">req/s</div></div>
+ </div>
+ <div class="sevstrip">
+  <i style="flex:3;background:var(--crit);color:var(--crit)"></i><i style="flex:9;background:var(--high);color:var(--high)"></i>
+  <i style="flex:17;background:var(--med);color:var(--med)"></i><i style="flex:12;background:var(--low);color:var(--low)"></i>
+  <i style="flex:21;background:var(--info);color:var(--info)"></i>
+ </div>
+</div>
+
+<div class="layer scan"></div>
+<div class="layer vig"></div>
+<script src="fx.js"></script>
+<script>
+ hexColumns(document.getElementById('hexL'),5,100,7);
+ hexColumns(document.getElementById('hexR'),5,100,99);
+ hudRings(document.getElementById('rings'),215,405,160);
+ document.querySelectorAll('#rings text').forEach(t=>t.remove());
+ circuits(document.getElementById('circ'),[
+  'M40 330 L40 300 L20 280 L20 250',
+  'M390 330 L390 300 L410 280 L410 250',
+  'M30 480 L30 520 L14 536 L14 580',
+  'M400 480 L400 520 L416 536 L416 580']);
+</script>
+</body></html>

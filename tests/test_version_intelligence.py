@@ -116,8 +116,12 @@ class VersionCatalogTests(unittest.IsolatedAsyncioTestCase):
         findings = await VersionAuditor(self.db).run(ctx)
         self.assertGreaterEqual(len(findings), 2)
         self.assertTrue(all(f.category == 'Componentes/Versiones' and f.manual_command for f in findings))
-        http.request.assert_awaited_once()
-        self.assertEqual(http.request.await_args.args[1], 'https://example.test/app.js')
+        requested = [call.args[1] for call in http.request.await_args_list]
+        self.assertIn('https://example.test/app.js', requested)
+        # Same-origin only: the third-party CDN script is never fetched; the
+        # remaining requests are lockfile probes on the target itself.
+        self.assertTrue(all(url.startswith('https://example.test/') for url in requested))
+        self.assertNotIn('https://cdn.example/app.js', requested)
 
 
 class DashboardCountTests(unittest.TestCase):

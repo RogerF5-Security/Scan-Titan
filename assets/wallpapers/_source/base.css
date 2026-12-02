@@ -1,0 +1,67 @@
+/* Scan Titan wallpapers — estilos compartidos */
+:root{
+  --bg:#050608; --red:#ff2b2b; --red2:#ff5a4a; --cyan:#35e8ff; --stone:#9aa0a8;
+  --txt:#d9dde3; --dim:#6b7280; --panel:rgba(10,12,16,.72); --line:rgba(255,43,43,.35);
+  --crit:#ff2b4f; --high:#ff8a2b; --med:#ffd23f; --low:#4ea8ff; --info:#8b93a1;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;background:var(--bg);overflow:hidden}
+body{font-family:Consolas,"Cascadia Mono",monospace;color:var(--txt);position:relative}
+.layer{position:absolute;inset:0;pointer-events:none}
+.glow{background:
+  radial-gradient(ellipse 38% 46% at var(--cx,50%) var(--cy,42%),rgba(255,30,30,.30),transparent 70%),
+  radial-gradient(ellipse 70% 60% at var(--cx,50%) var(--cy,42%),rgba(120,0,0,.25),transparent 80%),
+  radial-gradient(ellipse at 50% 120%,rgba(53,232,255,.07),transparent 60%)}
+.gridwall{background-image:
+  linear-gradient(rgba(255,43,43,.07) 1px,transparent 1px),
+  linear-gradient(90deg,rgba(255,43,43,.07) 1px,transparent 1px);
+  background-size:32px 32px;
+  -webkit-mask-image:radial-gradient(ellipse 55% 55% at var(--cx,50%) var(--cy,42%),#000 10%,transparent 75%)}
+.floor{position:absolute;left:-50%;right:-50%;height:60%;bottom:-8%;
+  background-image:linear-gradient(rgba(255,43,43,.55) 1.5px,transparent 1.5px),
+  linear-gradient(90deg,rgba(255,43,43,.55) 1.5px,transparent 1.5px);
+  background-size:70px 70px;transform:perspective(500px) rotateX(64deg);transform-origin:50% 100%;
+  -webkit-mask-image:linear-gradient(to top,rgba(0,0,0,.55),transparent 85%)}
+.hexcol{position:absolute;top:0;bottom:0;font-size:11px;line-height:14px;color:rgba(255,60,60,.13);
+  white-space:pre;overflow:hidden;letter-spacing:1px}
+.scan{background:repeating-linear-gradient(to bottom,rgba(255,255,255,.025) 0 1px,transparent 1px 3px)}
+.vig{background:radial-gradient(ellipse at 50% 45%,transparent 55%,rgba(0,0,0,.85) 100%)}
+.logo{position:absolute;filter:drop-shadow(0 0 22px rgba(255,40,40,.45)) drop-shadow(0 0 70px rgba(255,0,0,.25)) drop-shadow(0 18px 30px rgba(0,0,0,.9))}
+.title{font-family:Bahnschrift,"Segoe UI",sans-serif;font-weight:700;font-stretch:condensed;text-transform:uppercase;
+  background:linear-gradient(180deg,#ffffff 0%,#c9ced6 45%,#6d737c 55%,#d7dbe1 100%);-webkit-background-clip:text;color:transparent;
+  filter:drop-shadow(0 0 18px rgba(255,40,40,.55)) drop-shadow(0 3px 0 #2a0000)}
+.title b{background:linear-gradient(180deg,#ff8a7a,#ff2b2b 50%,#9a0000);-webkit-background-clip:text;color:transparent}
+.sub{color:var(--stone);letter-spacing:.35em;text-transform:uppercase}
+.sub i{color:var(--red);font-style:normal}
+.panel{position:absolute;background:var(--panel);border:1px solid rgba(255,43,43,.28);
+  box-shadow:0 0 0 1px rgba(0,0,0,.6),0 0 30px rgba(255,0,0,.08),inset 0 0 40px rgba(255,0,0,.04);
+  backdrop-filter:blur(2px);clip-path:polygon(0 0,calc(100% - 18px) 0,100% 18px,100% 100%,18px 100%,0 calc(100% - 18px))}
+.panel::before{content:"";position:absolute;left:0;top:0;width:60px;height:2px;background:var(--red);box-shadow:0 0 10px var(--red)}
+.ph{display:flex;justify-content:space-between;align-items:center;font-size:11px;letter-spacing:.2em;color:var(--red2);
+  text-transform:uppercase;padding:10px 14px 8px;border-bottom:1px solid rgba(255,43,43,.18)}
+.ph span:last-child{color:var(--dim)}
+.term{font-size:12.5px;line-height:1.55;padding:10px 14px;white-space:pre}
+.c-r{color:var(--red)} .c-c{color:var(--cyan)} .c-g{color:#3dff9a} .c-y{color:var(--med)} .c-o{color:var(--high)}
+.c-d{color:var(--dim)} .c-w{color:#fff} .c-s{color:var(--stone)}
+.bad{display:inline-block;padding:0 5px;border-radius:2px;font-weight:700;color:#000}
+.cursor{display:inline-block;width:8px;height:14px;background:var(--red);vertical-align:-2px;box-shadow:0 0 8px var(--red)}
+.kpis{display:grid;gap:8px;padding:12px 14px}
+.kpi .v{font-family:Bahnschrift,sans-serif;font-weight:700;font-size:30px;color:#fff;text-shadow:0 0 12px rgba(255,43,43,.6)}
+.kpi .l{font-size:10px;letter-spacing:.18em;color:var(--dim);text-transform:uppercase}
+.sev{padding:10px 14px 14px}
+.sev .row{display:grid;grid-template-columns:78px 1fr 30px;align-items:center;gap:10px;font-size:12px;margin:7px 0}
+.sev .bar{height:8px;background:rgba(255,255,255,.06);position:relative;overflow:hidden}
+.sev .bar i{position:absolute;inset:0 auto 0 0;box-shadow:0 0 10px currentColor}
+.sev .n{text-align:right;color:#fff}
+.pipe{position:absolute;display:flex;align-items:center;gap:0}
+.stage{position:relative;text-align:center;font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:var(--stone)}
+.stage .num{font-family:Bahnschrift,sans-serif;font-weight:700;color:var(--red);text-shadow:0 0 10px var(--red)}
+.stage.on{color:#fff}
+.arrow{flex:1;height:2px;background:linear-gradient(90deg,rgba(255,43,43,.8),rgba(53,232,255,.6));box-shadow:0 0 8px rgba(255,43,43,.6);position:relative}
+.arrow::after{content:"";position:absolute;right:-1px;top:-4px;border-left:8px solid var(--cyan);border-top:5px solid transparent;border-bottom:5px solid transparent}
+.chips{position:absolute;display:flex;flex-wrap:wrap;justify-content:center;gap:8px}
+.chip{font-size:11px;letter-spacing:.12em;padding:4px 10px;border:1px solid rgba(53,232,255,.35);color:var(--cyan);
+  background:rgba(53,232,255,.05);text-transform:uppercase}
+.hud{position:absolute;font-size:11px;letter-spacing:.25em;color:var(--dim);text-transform:uppercase}
+.hud b{color:var(--red);font-weight:400}
+.hud .ok{color:#3dff9a}

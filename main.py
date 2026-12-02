@@ -71,6 +71,13 @@ def main(argv: list[str] | None = None) -> int:
         return serve_daily(Path(os.environ["SCAN_TITAN_DASHBOARD_FILE"]))
     if args and args[0] == "--health-check":
         return run_health_check()
+    if args and args[0] == "--retest":
+        from retest import main as retest_main
+
+        code = retest_main(args[1:], Path(os.environ["SCAN_TITAN_STATE_FILE"]), Path(os.environ["SCAN_TITAN_REPORTS_DIR"]))
+        if code == 0 and "--dry-run" not in args:
+            run_dashboard()
+        return code
 
     from Main import main as engine_main
 

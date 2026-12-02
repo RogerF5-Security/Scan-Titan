@@ -1,3 +1,24 @@
+## Unreleased — Motores externos sin cortes prematuros (2026-11-30)
+
+- ZAP: el escaneo activo ya no se corta al agotar `active_timeout_seconds` si sigue avanzando; continúa mientras suba el porcentaje o el número de peticiones (`ascan/view/scans`), hasta `active_max_seconds` (3600 s; 7200 en `--full`). Antes se detenía en ~70 % con alertas activas sin probar. Se detiene antes solo si no hay avance durante `progress_timeout_seconds`.
+- ZAP: antes del activo se fijan `threads_per_host` (4; ZAP usa 2) y `max_rule_minutes` (8) para que una regla lenta no consuma todo el presupuesto. Si el escaneo se detiene, la cobertura y el registro listan las reglas sin completar.
+- Nuclei: segunda pasada DAST tras ZAP solo con las URLs parametrizadas nuevas que descubrieron sus spiders; antes la DAST veía 1 URL en objetivos con pocos enlaces. Las listas temporales de objetivos de Nuclei se eliminan al terminar.
+- Reconocimiento: los formularios GET se convierten en URLs con sus parámetros, de modo que los módulos de inyección y Nuclei DAST los prueban.
+- Nuclei DAST: el comando de verificación de un resultado de fuzzing usa `-dast` y la URL original (antes cargaba 0 plantillas), y el parámetro afectado se deduce de la URL cuando Nuclei no lo informa.
+- Identidad: «Publicly accessible access-log file» (Nuclei) se fusiona con log expuesto y «Server Leaks Version Information» / `X-Powered-By` forman la familia `server-version-disclosure`.
+- Laboratorio: con `--with-external` las salidas crudas de los motores quedan en el workspace temporal, no en `audit_reports`.
+- Consola: barra de estado fija en la última línea (terminal interactiva), redibujada cada segundo: tiempo de escaneo, objetivos terminados, vulnerabilidades por severidad y, por cada objetivo en curso, la herramienta o módulo con su avance real y el tiempo que lleva. El avance sale de la salida que las herramientas ya producen, sin peticiones extra: Nmap con `--stats-every 10s` (fase, % y tiempo restante), FFUF sin `-s` (rutas probadas, req/s y restante), Nuclei `-stats-json` (%, peticiones, req/s, coincidencias) y ZAP (% y peticiones). El log queda para eventos: inicio y fin de cada perfil, módulo en una línea, vulnerabilidades numeradas `[VULN #n]` en bloque compacto (objetivo, URL, parámetro, payload, evidencia, clasificación, comando de verificación e ID), fin de objetivo con su duración y resumen final. Los comandos completos solo con `--verbose-startup` (siguen en el log de observabilidad). Los latidos solo se imprimen ante hallazgos nuevos; con salida redirigida (archivo, CI) hay una línea de estado cada 30 s. CPU/RAM quedan en el monitor. Se imprime menos que antes.
+- Nmap: `ssl_tls_surface` y `vulners_cvss` usan los servicios abiertos del perfil base (TLS en cualquier puerto, servicios con producto/versión como SSH o MySQL) en lugar de listas fijas, con `--script-timeout`. Si el perfil base no encontró servicios aplicables, se omiten con motivo registrado.
+
+## Unreleased — Versiones v2, reprueba y exportaciones (2026-11-24)
+
+- Versiones: extractores de contenido y hashes SHA-1 de RetireJS sobre el JavaScript servido (p. ej. Next.js en su chunk principal, antes no detectado), source maps del mismo origen (rutas pnpm/yarn y `sourcesContent`) y lockfiles publicados (`package-lock.json` sin dependencias de desarrollo; `yarn.lock` solo para dependencias de ejecución de `package.json`). El nombre de archivo queda como pista de reconocimiento. Versiones de pre-lanzamiento no se comparan con rangos.
+- CISA KEV en el catálogo local: un aviso explotado activamente eleva la prioridad del resumen de componente (máximo High) y se cita en evidencia y remediación.
+- Comando de verificación de versiones: imprime el fragmento exacto con la versión o el SHA-1 del archivo (antes solo `curl -I`).
+- `python main.py --retest <IDs|all|target=...> [--dry-run]`: reprueba determinista de cabeceras, cookies, CORS, redirección abierta, XSS validado, archivos expuestos y versiones. Solo una respuesta concluyente sin la prueba cierra un hallazgo; timeouts, bloqueos y familias sin reprueba quedan INCONCLUSO sin cambiar el estado. Informe `retest_<fecha>.json` y Daily regenerado.
+- Exportaciones generadas con el Daily: `Scan_Titan_Findings.xlsx` (resumen, hallazgos y "Por validar"), SARIF 2.1.0 y JSON "Generic Findings Import" de DefectDojo; los dos últimos solo con vulnerabilidades con prueba.
+- Laboratorio: 13 vulnerabilidades esperadas (Next.js con avisos), señuelo de constante `version`, modo corregido y verificación de la reprueba (ningún cierre erróneo en modo vulnerable; cierre de todo lo reprobable en modo corregido).
+
 ## [22.6.1] - 2026-11-30
 
 Endurecimiento de seguridad: los datos del objetivo ya no pueden escapar de los comandos de reproducción ni del visor Daily.
@@ -11,6 +32,7 @@ Endurecimiento de seguridad: los datos del objetivo ya no pueden escapar de los 
 - Método HTTP: solo se emiten métodos `[A-Z]{1,16}`; cualquier otro valor vuelve a `GET`.
 - Daily en vivo: los archivos de evidencia e informes auxiliares se sirven con `Content-Security-Policy: sandbox` (origen opaco), de modo que un HTML con marcado del objetivo no puede leer el token de triage ni enviar descartes. Se añaden `X-Frame-Options: DENY` y `Referrer-Policy: no-referrer`.
 - `Tool_Inventory.html`: herramienta, fuente y notas se escapan con `html.escape`.
+- Copia local (History, con «Versiones v2»): el mismo fallo existía en `version_check_command()`, que concatenaba la URL del componente y el patrón de versión sin escapar, a veces entre comillas simples (con `'`, `’` o `$(...)` el comando pegado ejecutaba código; reproducido en 16/36 casos en PowerShell 5.1 y 7). Ahora escapa la URL con `powershell_quote`/`shlex`, el patrón con `powershell_literal`/`shlex` y antepone `--`. Tres tests de regresión nuevos en `tests/test_security_hardening.py`.
 - Pruebas: `tests/test_security_hardening.py` (13 casos de regresión). Laboratorio `tools/vuln_lab.py`: 12/12, 0 falsos positivos, 17/17 comandos.
 
 ## [22.6.0] - 2026-11-24

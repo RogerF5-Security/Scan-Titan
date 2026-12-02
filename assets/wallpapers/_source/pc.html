@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>Scan Titan — PC</title>
+<link rel="stylesheet" href="base.css">
+<style>
+ body{width:1920px;height:1080px;--cx:50%;--cy:40%}
+ .logo{width:560px;left:680px;top:150px}
+ .title{position:absolute;left:0;right:0;top:722px;text-align:center;font-size:118px;letter-spacing:22px;line-height:1}
+ .sub{position:absolute;left:0;right:0;top:852px;text-align:center;font-size:15px}
+ .pipe{left:330px;right:330px;top:905px}
+ .chips{left:400px;right:400px;top:968px}
+ #rings,#circ{position:absolute;left:0;top:0}
+</style></head>
+<body>
+<div class="layer glow"></div>
+<div class="layer gridwall"></div>
+<div class="layer" style="overflow:hidden"><div class="floor"></div></div>
+<div class="hexcol" id="hexL" style="left:14px;width:430px"></div>
+<div class="hexcol" id="hexR" style="right:14px;width:430px;text-align:right"></div>
+<svg id="circ" width="1920" height="1080"></svg>
+<svg id="rings" width="1920" height="1080"></svg>
+<img class="logo" src="logo.png" alt="">
+
+<!-- HUD superior -->
+<div class="hud" style="left:40px;top:26px"><b>■</b> RF5 // SCAN TITAN // OPS CONSOLE</div>
+<div class="hud" style="left:0;right:0;top:26px;text-align:center">VULNERABILITY ASSESSMENT ENGINE <b>·</b> v22.6.1</div>
+<div class="hud" style="right:40px;top:26px">ESTADO <span class="ok">● ARMADO</span> <b>·</b> SOLO ALCANCE AUTORIZADO</div>
+<div style="position:absolute;left:40px;right:40px;top:50px;height:1px;background:linear-gradient(90deg,transparent,rgba(255,43,43,.6),transparent)"></div>
+
+<!-- Terminal CLI -->
+<div class="panel" style="left:48px;top:110px;width:560px;height:558px">
+ <div class="ph"><span>▌ terminal :: main.py</span><span>pwsh · rf5@titan</span></div>
+ <div class="term"><span class="c-r">┌──(</span><span class="c-w">rf5㉿titan</span><span class="c-r">)-[</span><span class="c-c">~/Scan-Titan</span><span class="c-r">]</span>
+<span class="c-r">└─$</span> <span class="c-w">python main.py -t portal.example.test --enable-zap</span>
+
+<span class="c-r">  ███ SCAN TITAN</span> <span class="c-d">v22.6.1 · motor DAST + recon</span>
+<span class="c-d">  ─────────────────────────────────────────────</span>
+<span class="c-g">[+]</span> 1 Preparación   <span class="c-d">config.yaml ✓  herramientas</span> <span class="c-w">9/9</span>
+<span class="c-g">[+]</span> 2 Recon         <span class="c-d">nmap -sV ▸</span> <span class="c-w">14</span> <span class="c-d">servicios · WAF</span> <span class="c-c">none</span>
+<span class="c-g">[+]</span> 3 Superficie    <span class="c-d">oráculo soft-404 ▸</span> <span class="c-w">1,284</span> <span class="c-d">rutas</span>
+<span class="c-y">[»]</span> 4 Pruebas       <span class="c-w">28</span> <span class="c-d">módulos async · tope</span> <span class="c-w">20</span> <span class="c-d">req</span>
+<span class="c-d">    ├─</span> sqli        <span class="c-r">██████████</span> <span class="c-g">2/2 diff</span>
+<span class="c-d">    ├─</span> xss         <span class="c-r">████████</span><span class="c-d">░░</span> <span class="c-c">ctx:attr</span>
+<span class="c-d">    ├─</span> ssrf        <span class="c-r">██████</span><span class="c-d">░░░░</span> <span class="c-d">callback</span>
+<span class="c-d">    ├─</span> cors        <span class="c-r">██████████</span> <span class="c-g">ok</span>
+<span class="c-d">    └─</span> nuclei:cve  <span class="c-r">████</span><span class="c-d">░░░░░░</span> <span class="c-d">4,230/10k</span>
+
+<span class="bad" style="background:var(--crit)">CRIT</span> <span class="c-s">STV-67CFCAE3B195</span> <span class="c-w">.git/config expuesto</span>
+<span class="bad" style="background:var(--high)">HIGH</span> <span class="c-s">STV-1A2B3C4D5E6F</span> <span class="c-w">SQLi booleana</span>
+<span class="bad" style="background:var(--med)">MED </span> <span class="c-s">STV-9C0FFEE01D2A</span> <span class="c-w">CORS reflejado</span>
+<span class="c-g">[✓]</span> 5 Validación    <span class="c-d">control vs prueba ▸</span> <span class="c-g">reproducido</span>
+<span class="c-g">[✓]</span> 6 Reportes      <span class="c-c">Daily_vulns_report.html</span>
+<span class="c-r">└─$</span> <span class="c-w">python main.py --retest all --dry-run</span>
+<span class="c-g">[✓]</span> <span class="c-r">PERSISTE</span> <span class="c-w">2</span> <span class="c-d">·</span> <span class="c-g">CORREGIDO</span> <span class="c-w">5</span> <span class="c-d">·</span> <span class="c-y">INCONCLUSO</span> <span class="c-w">1</span>
+<span class="c-r">└─$</span> <span class="cursor"></span></div>
+</div>
+
+<!-- Panel derecho: métricas -->
+<div class="panel" style="right:48px;top:110px;width:560px;height:150px">
+ <div class="ph"><span>▌ estado del motor</span><span>portal.example.test</span></div>
+ <div class="kpis" style="grid-template-columns:repeat(4,1fr)">
+  <div class="kpi"><div class="v">62</div><div class="l">hallazgos</div></div>
+  <div class="kpi"><div class="v" style="color:#3dff9a">41</div><div class="l">validados</div></div>
+  <div class="kpi"><div class="v" style="color:var(--med)">21</div><div class="l">por validar</div></div>
+  <div class="kpi"><div class="v" style="color:var(--cyan)">6/6</div><div class="l">objetivos</div></div>
+ </div>
+ <div style="padding:0 14px"><div style="display:flex;justify-content:space-between;font-size:11px;color:var(--dim);letter-spacing:.15em"><span>PROGRESO GLOBAL</span><span class="c-c">87.4%</span></div>
+ <div style="height:6px;background:rgba(255,255,255,.06);margin-top:6px"><div style="height:100%;width:87.4%;background:linear-gradient(90deg,#ff2b2b,#35e8ff);box-shadow:0 0 10px #ff2b2b"></div></div></div>
+</div>
+
+<div class="panel" style="right:48px;top:274px;width:560px;height:190px">
+ <div class="ph"><span>▌ severidad · identidad canónica</span><span>OWASP 2025</span></div>
+ <div style="display:flex;align-items:center">
+  <div id="donut" style="padding:8px 0 0 14px"></div>
+  <div class="sev" style="flex:1;padding-top:4px">
+   <div class="row"><span style="color:var(--crit)">● Crítica</span><div class="bar"><i style="width:14%;background:var(--crit);color:var(--crit)"></i></div><span class="n">3</span></div>
+   <div class="row"><span style="color:var(--high)">● Alta</span><div class="bar"><i style="width:42%;background:var(--high);color:var(--high)"></i></div><span class="n">9</span></div>
+   <div class="row"><span style="color:var(--med)">● Media</span><div class="bar"><i style="width:81%;background:var(--med);color:var(--med)"></i></div><span class="n">17</span></div>
+   <div class="row"><span style="color:var(--low)">● Baja</span><div class="bar"><i style="width:57%;background:var(--low);color:var(--low)"></i></div><span class="n">12</span></div>
+   <div class="row"><span style="color:var(--info)">● Info</span><div class="bar"><i style="width:100%;background:var(--info);color:var(--info)"></i></div><span class="n">21</span></div>
+  </div>
+ </div>
+</div>
+
+<div class="panel" style="right:48px;top:478px;width:272px;height:190px">
+ <div class="ph"><span>▌ ritmo http</span><span>req/s</span></div>
+ <div style="padding:8px 14px 0"><span style="font-family:Bahnschrift;font-weight:700;font-size:26px;color:var(--cyan);text-shadow:0 0 10px var(--cyan)">11.3</span> <span class="c-d" style="font-size:11px">req/s · 6 activas</span></div>
+ <div id="area" style="padding:8px 14px"></div>
+</div>
+<div class="panel" style="right:48px;top:478px;width:272px;height:190px;transform:translateX(-288px)">
+ <div class="ph"><span>▌ nuevas vs resueltas</span><span>14 d</span></div>
+ <div style="padding:8px 14px 0;font-size:11px"><span class="c-r">■ nuevas</span> &nbsp;<span class="c-c">■ resueltas</span> &nbsp;<span class="c-g">neto −9</span></div>
+ <div id="trend" style="padding:10px 14px"></div>
+</div>
+
+<!-- Título -->
+<div class="title">SCAN <b>TITAN</b></div>
+<div class="sub">recon <i>▸</i> prueba <i>▸</i> valida <i>▸</i> reporta <i>▸</i> da seguimiento</div>
+
+<!-- Pipeline -->
+<div class="pipe">
+ <div class="stage on"><div class="num">01</div>Preparación</div><div class="arrow" style="margin:0 14px"></div>
+ <div class="stage on"><div class="num">02</div>Reconocimiento</div><div class="arrow" style="margin:0 14px"></div>
+ <div class="stage on"><div class="num">03</div>Superficie</div><div class="arrow" style="margin:0 14px"></div>
+ <div class="stage on"><div class="num">04</div>Pruebas</div><div class="arrow" style="margin:0 14px"></div>
+ <div class="stage on"><div class="num">05</div>Validación</div><div class="arrow" style="margin:0 14px"></div>
+ <div class="stage on"><div class="num">06</div>Estado y reportes</div>
+</div>
+<div class="chips">
+ <span class="chip">nmap nse</span><span class="chip">nuclei</span><span class="chip">owasp zap</span><span class="chip">ffuf</span><span class="chip">whatweb</span>
+ <span class="chip">wafw00f</span><span class="chip">subfinder</span><span class="chip">katana</span><span class="chip">httpx</span>
+</div>
+
+<div class="layer scan"></div>
+<div class="layer vig"></div>
+<script src="fx.js"></script>
+<script>
+ hexColumns(document.getElementById('hexL'),12,80,7);
+ hexColumns(document.getElementById('hexR'),12,80,99);
+ const cx=960, cy=430;
+ hudRings(document.getElementById('rings'),cx,cy,300);
+ circuits(document.getElementById('circ'),[
+  'M620 300 L560 300 L540 280 L470 280',
+  'M620 560 L600 580 L520 580 L500 600 L460 600',
+  'M1300 300 L1360 300 L1380 280 L1450 280',
+  'M1300 560 L1320 580 L1400 580 L1420 600 L1460 600']);
+ donut(document.getElementById('donut'),150,[[3,'#ff2b4f'],[9,'#ff8a2b'],[17,'#ffd23f'],[12,'#4ea8ff'],[21,'#8b93a1']],['62','HALLAZGOS']);
+ areaChart(document.getElementById('area'),244,96,[4,6,9,12,13,12,10,7,6,6,8,11,13,14,13,12,11.3],'#35e8ff','ga');
+ trendBars(document.getElementById('trend'),244,110,[5,3,6,2,4,7,3,2,4,1,3,2,1,2],[2,4,3,5,2,4,6,3,5,4,2,5,3,4]);
+</script>
+</body></html>
