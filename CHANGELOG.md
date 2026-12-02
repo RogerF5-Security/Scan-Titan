@@ -1,3 +1,18 @@
+## [22.6.1] - 2026-11-30
+
+Endurecimiento de seguridad: los datos del objetivo ya no pueden escapar de los comandos de reproducción ni del visor Daily.
+
+### Seguridad (2026-11-30)
+
+- Comandos de reproducción PowerShell: `powershell_quote()` escapa también las comillas tipográficas `“ ” „`, que PowerShell trata como comillas dobles; una URL hostil con `”` podía cerrar la cadena y ejecutar comandos al pegar la verificación. Se añade `powershell_literal()` (comillas simples, incluidas `‘ ’ ‚ ‛`) para la reproducción diferencial de inyecciones. Los caracteres de control y saltos de línea se codifican como `%XX`.
+- Inteligencia de versiones: el comando de verificación insertaba la URL del componente sin escapar entre comillas dobles (`$(...)` se ejecutaba en PowerShell). Ahora usa `version_replay()` con escapado PowerShell en Windows y `shlex` en Linux, y `--` antes de la URL.
+- Cuerpos de petición: `--data` y `--data-urlencode` se sustituyen por `--data-raw` (el formulario se codifica con `urlencode`). Con un payload que empezaba por `@`, `--data` leía un archivo local del analista y enviaba su contenido al objetivo (verificado en PowerShell 7.5).
+- Reproducción diferencial: `Select-String ... | Select-Object -ExpandProperty Line`. En pwsh 7 con salida redirigida los `MatchInfo` se imprimían vacíos y la prueba no se veía; el laboratorio pasa de 14/17 a 17/17 comandos en pwsh 7.5.4 sin cambiar el resultado en Windows PowerShell 5.1.
+- Método HTTP: solo se emiten métodos `[A-Z]{1,16}`; cualquier otro valor vuelve a `GET`.
+- Daily en vivo: los archivos de evidencia e informes auxiliares se sirven con `Content-Security-Policy: sandbox` (origen opaco), de modo que un HTML con marcado del objetivo no puede leer el token de triage ni enviar descartes. Se añaden `X-Frame-Options: DENY` y `Referrer-Policy: no-referrer`.
+- `Tool_Inventory.html`: herramienta, fuente y notas se escapan con `html.escape`.
+- Pruebas: `tests/test_security_hardening.py` (13 casos de regresión). Laboratorio `tools/vuln_lab.py`: 12/12, 0 falsos positivos, 17/17 comandos.
+
 ## [22.6.0] - 2026-11-24
 
 Precisión de detección, Daily histórico y web informativa. Notas completas en [docs/releases/v22.6.0.md](docs/releases/v22.6.0.md).
