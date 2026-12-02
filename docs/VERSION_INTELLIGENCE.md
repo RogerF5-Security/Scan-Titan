@@ -13,6 +13,28 @@ Archivo: `data/version_catalog.json`. Cada fuente incluye URL, fecha de descarga
 
 No es una copia completa de NVD ni una garantia de cobertura universal. Nmap/Vulners y Nuclei siguen aportando sus propios avisos al pipeline existente. La ausencia de coincidencia en este catalogo no demuestra que una version sea segura.
 
+- [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog): catalogo de vulnerabilidades explotadas activamente. Se guarda solo el CVE, la fecha de alta y el uso en ransomware. Un aviso presente en KEV eleva la prioridad del hallazgo (hasta High); nunca a Critical, porque la coincidencia de version no demuestra la ruta vulnerable.
+
+## Deteccion de versiones (v2)
+
+Ademas de los marcadores explicitos (`jQuery v3.4.1`, `Server: nginx/1.18.0`), el motor usa los extractores publicados por RetireJS sobre el contenido servido:
+
+| Fuente | Que se lee | Uso |
+| --- | --- | --- |
+| Contenido del JavaScript | Patrones de RetireJS dentro del archivo, por ejemplo el chunk principal de Next.js (`window.__NEXT_DATA__ ... version="13.4.1"`) | Hallazgo |
+| Hash del archivo | SHA-1 exacto del archivo servido contra los hashes de RetireJS | Hallazgo |
+| Source maps del mismo origen | Rutas de pnpm/yarn con version (`node_modules/.pnpm/next@13.4.1/...`) y codigo embebido en `sourcesContent` | Hallazgo |
+| Lockfiles publicados | `package-lock.json` (sin dependencias de desarrollo) y `yarn.lock` solo para dependencias de ejecucion declaradas en `package.json` | Hallazgo |
+| Nombre o ruta del archivo | `jquery-3.4.1.min.js` | Solo pista de reconocimiento (`component_hints`) |
+
+Controles contra falsos positivos:
+
+- El nombre de un archivo no basta: un archivo renombrado o parcheado engañaria a la correlacion.
+- Un lockfile solo cuenta si el cuerpo es un lockfile valido; una pagina comodin o un 404 con codigo 200 no produce nada.
+- Versiones de pre-lanzamiento o de proveedor (`14.0.0-canary.5`, sufijos de distribucion) no se comparan con rangos.
+- Una constante de la aplicacion llamada `version` no es una libreria: solo cuentan los patrones especificos de cada libreria.
+- El comando de verificacion imprime el fragmento exacto que contiene la version (o el SHA-1 del archivo).
+
 ## Evidencia y precision
 
 Se recopilan marcadores explicitos de headers y servicios; versiones estructuradas de WhatWeb/Wappy; nombres de scripts versionados y comentarios de librerias JS. Se leen como maximo 12 scripts del mismo origen, sin ejecutar su contenido ni visitar CDN externos. La informacion detectada sin version precisa permanece en reconocimiento.

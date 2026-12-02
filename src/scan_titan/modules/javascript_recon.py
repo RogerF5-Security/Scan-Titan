@@ -9,6 +9,15 @@ from urllib.parse import parse_qsl, urljoin, urlsplit
 from bs4 import BeautifulSoup
 
 
+def _fingerprints():
+    """Version extractors from the local catalog; recon never fails because of them."""
+    try:
+        from version_intelligence import load_fingerprints
+        return load_fingerprints()
+    except Exception:
+        return None
+
+
 def analyze_javascript(source: str, text: str, origin: str) -> dict:
     endpoints = []
     patterns = [r"(?:fetch|axios\.(?:get|post|put|delete|patch))\s*\(\s*['\"]([^'\"\s]{1,500})",
@@ -62,6 +71,7 @@ async def javascript_recon(ctx, response):
     sources = [(response.final_url, "\n".join(tag.string or tag.get_text() for tag in soup.find_all("script", src=False)))]
     seen = set()
     map_count = 0
+    fingerprints = _fingerprints()
     while sources or queue:
         if ctx.should_stop():
             inventory["coverage"].append({"state": "stopped"})
@@ -88,7 +98,13 @@ async def javascript_recon(ctx, response):
             text = result.text
         truncated = len(text) > 500000
         info = analyze_javascript(source, text[:500000], ctx.target.url)
-        inventory["scripts"].append({"url": source, "sha256": info["sha256"], "characters": len(text), "truncated": truncated})
+        fingerprinted = False
+        if fingerprints is not None:
+            components = fingerprints.scan_text(text, source, "javascript_content")
+            ctx.recon.setdefault("component_observations", []).extend(components)
+            fingerprinted = True
+        inventory["scripts"].append({"url": source, "sha256": info["sha256"], "characters": len(text), "truncated": truncated,
+                                     "fingerprinted": fingerprinted})
         for field in ("endpoints", "dom_flows", "secret_candidates", "storage_keys"):
             inventory[field].extend(info[field])
         queue.extend(urljoin(source, item) for item in info["imports"])
@@ -107,6 +123,10 @@ async def javascript_recon(ctx, response):
                         if parsed_map.get("version") == 3 and isinstance(parsed_map.get("sources"), list):
                             item.update(state="valid_source_map", files=parsed_map["sources"][:100],
                                         embedded_sources=sum(bool(x) for x in parsed_map.get("sourcesContent", [])))
+                            if fingerprints is not None:
+                                from version_intelligence import fingerprint_source_map
+                                ctx.recon.setdefault("component_observations", []).extend(
+                                    fingerprint_source_map(parsed_map, map_url, fingerprints))
                             for index, code in enumerate(parsed_map.get("sourcesContent", [])[:20]):
                                 if isinstance(code, str):
                                     embedded = analyze_javascript(map_url + "#source=" + str(index), code[:100000], ctx.target.url)

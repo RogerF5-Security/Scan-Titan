@@ -48,6 +48,7 @@ from modules.common import (
     Finding,
     ScanContext,
     ScanLimits,
+    powershell_quote,
     ScanPolicy,
     SEVERITY_ORDER,
     Target,
@@ -148,9 +149,10 @@ except ImportError:
 
     class Fore:  # type: ignore[no-redef]
         RED = GREEN = YELLOW = BLUE = MAGENTA = CYAN = WHITE = LIGHTRED_EX = ""
+        LIGHTBLACK_EX = LIGHTGREEN_EX = LIGHTCYAN_EX = LIGHTYELLOW_EX = LIGHTMAGENTA_EX = ""
 
     class Style:  # type: ignore[no-redef]
-        RESET_ALL = ""
+        RESET_ALL = BRIGHT = DIM = ""
 
 
 def configure_output_encoding() -> None:
@@ -377,6 +379,7 @@ class RuntimeTelemetry:
         self.write()
 
     def target_start(self, target: Target) -> None:
+        ScanStatus.target_start(target.display)
         self._target_started = time.monotonic()
         self._active_targets.add(target.display)
         self._module_index_by_target[target.display] = 0
@@ -405,6 +408,10 @@ class RuntimeTelemetry:
         self.write()
 
     def target_end(self, target: Target, findings: list[Finding], duration: float) -> None:
+        elapsed = ScanStatus.target_done(target.display)
+        Console.ok(f"{Style.BRIGHT}OBJETIVO TERMINADO{Style.RESET_ALL} {target.display} en {ScanStatus.clock(elapsed)} | "
+                   f"{ScanStatus.by_target.get(target.display, 0)} vulns | "
+                   f"objetivos {ScanStatus.targets_done}/{ScanStatus.targets_total}")
         self._active_targets.discard(target.display)
         self._completed_targets.add(target.display)
         completed = len(self._completed_targets)
@@ -425,6 +432,7 @@ class RuntimeTelemetry:
         self.write()
 
     def target_failed(self, target: Target, error: Any) -> None:
+        ScanStatus.target_done(target.display)
         self._active_targets.discard(target.display)
         self._completed_targets.add(target.display)
         total = max(1, int(self.state.get("target_total") or 1))
@@ -438,6 +446,7 @@ class RuntimeTelemetry:
         self.write()
 
     def module_start(self, target: Target, module_name: str, total: int, timeout: int) -> None:
+        ScanStatus.set_doing(target.display, module_name)
         self._module_started = time.monotonic()
         self._module_started_by_target[(target.display, module_name)] = self._module_started
         self._module_index_by_target[target.display] = self._module_index_by_target.get(target.display, 0) + 1
@@ -490,6 +499,8 @@ class RuntimeTelemetry:
                            if item.get("module") == parent and item.get("target") == target), {})
         total = int(record.get("total") or self.state.get("module_total") or 0)
         percent = min(100.0, (float(tested) / total) * 100.0) if total > 0 else 0.0
+        hits_text = f" | {hits} hit(s)" if hits else ""
+        ScanStatus.set_progress(f"{clean_text(visible_detail, 38)} | {tested} pruebas{hits_text}", target=target)
         self.state.update(
             {
                 "current_target": target,
@@ -563,6 +574,8 @@ class RuntimeTelemetry:
 
     def external_start(self, tool: str, profile: str, target: str, command: list[str] | None = None) -> None:
         key = f"{tool}:{profile}"
+        ScanStatus.set_doing(target, f"{tool} {profile}")
+        ScanStatus.external_target = target
         self._active_external = (tool, profile, target)
         self.state.update(
             {
@@ -757,7 +770,236 @@ class RuntimeTelemetry:
         previous = float(self.state.get("global_percent") or 0.0)
         self.state["global_percent"] = max(previous, calculated)
 
+class ScanStatus:
+    """Run-wide status: what each target is doing, elapsed time and vulnerabilities.
+
+    Updated from telemetry hooks and from the output the tools already print,
+    so it costs no extra request; it is only rendered by the console.
+    """
+
+    started = time.monotonic()
+    targets_total = 0
+    targets_done = 0
+    active: dict[str, float] = {}
+    doing: dict[str, dict[str, Any]] = {}
+    external_target = ""
+    activity = ""
+    severities: Counter[str] = Counter()
+    by_target: Counter[str] = Counter()
+    last_output = time.monotonic()
+    paused = False
+    SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    spin = 0
+
+    @classmethod
+    def reset(cls, targets_total: int) -> None:
+        cls.started = time.monotonic()
+        cls.targets_total, cls.targets_done = targets_total, 0
+        cls.active, cls.doing, cls.activity, cls.external_target = {}, {}, "", ""
+        cls.severities, cls.by_target = Counter(), Counter()
+
+    @staticmethod
+    def clock(seconds: float) -> str:
+        seconds = max(0, int(seconds))
+        return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
+
+    @staticmethod
+    def short_clock(seconds: float) -> str:
+        seconds = max(0, int(seconds))
+        return f"{seconds // 3600}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}" if seconds >= 3600 \
+            else f"{seconds // 60:02d}:{seconds % 60:02d}"
+
+    @classmethod
+    def elapsed(cls) -> str:
+        return cls.clock(time.monotonic() - cls.started)
+
+    @classmethod
+    def target_start(cls, name: str) -> None:
+        cls.active[name] = time.monotonic()
+
+    @classmethod
+    def target_done(cls, name: str) -> float:
+        started = cls.active.pop(name, time.monotonic())
+        cls.doing.pop(name, None)
+        cls.targets_done += 1
+        return time.monotonic() - started
+
+    SHORT_NAMES = {
+        "network_vulnerability_scan": "base", "ssl_tls_surface": "tls", "vulners_cvss": "vulners",
+        "ssh_security": "ssh", "smb_security": "smb", "udp_services": "udp", "http_slowloris_check": "slowloris",
+        "route_fuzzing": "", "technology_fingerprint": "", "waf_fingerprint": "", "passive_subdomains": "",
+        "reconocimiento": "", "vulnerability_scan": "vulns", "cve_scan": "cves", "network_services_scan": "red",
+        "dast_scan": "dast", "conservative_scan": "exposiciones", "active": "activo",
+    }
+
+    @classmethod
+    def set_doing(cls, target: str, what: str) -> None:
+        tool, _, profile = what.partition(" ")
+        if profile in cls.SHORT_NAMES:
+            what = f"{tool} {cls.SHORT_NAMES[profile]}".strip()
+        if target:
+            cls.doing[target] = {"what": what, "progress": "", "since": time.monotonic()}
+        cls.activity = what
+
+    @classmethod
+    def set_progress(cls, progress: str, target: str | None = None) -> None:
+        target = target or cls.external_target
+        if target in cls.doing:
+            cls.doing[target]["progress"] = progress
+
+    @classmethod
+    def add_finding(cls, severity: str, target: str) -> None:
+        if severity in {"Critical", "High", "Medium", "Low"}:
+            cls.severities[severity] += 1
+            cls.by_target[target] += 1
+
+    @classmethod
+    def vulns(cls) -> str:
+        total = sum(cls.severities.values())
+        parts = [(Fore.LIGHTRED_EX, "C", "Critical"), (Fore.RED, "A", "High"),
+                 (Fore.YELLOW, "M", "Medium"), (Fore.CYAN, "B", "Low")]
+        detail = " ".join(f"{color}{label}{cls.severities.get(key, 0)}{Style.RESET_ALL}" for color, label, key in parts)
+        return f"{Fore.LIGHTRED_EX if total else Fore.LIGHTGREEN_EX}{Style.BRIGHT}{total} vulns{Style.RESET_ALL} {detail}"
+
+    @staticmethod
+    def host(target: str) -> str:
+        host = re.sub(r"^https?://", "", str(target)).split("/")[0]
+        if re.fullmatch(r"[\d.:]+", host):
+            return host
+        # First label is enough to tell targets apart in the bar (fac, facsec, portal...).
+        return host.split(".")[0][:18] if host.count(".") >= 2 else host[:18]
+
+    @classmethod
+    def bar(cls, width: int) -> str:
+        cls.spin = (cls.spin + 1) % len(cls.SPINNER)
+        state = (f"{Fore.YELLOW}{Style.BRIGHT}PAUSA{Style.RESET_ALL}" if cls.paused
+                 else f"{Fore.LIGHTGREEN_EX}{cls.SPINNER[cls.spin]}{Style.RESET_ALL}")
+        head = (f"{state} {Fore.WHITE}{Style.BRIGHT}{cls.elapsed()}{Style.RESET_ALL} {Fore.LIGHTBLACK_EX}│{Style.RESET_ALL} "
+                f"obj {cls.targets_done}/{cls.targets_total} {Fore.LIGHTBLACK_EX}│{Style.RESET_ALL} {cls.vulns()}")
+        room = width - visible_len(head) - 4
+        if room < 12:
+            return head
+        lanes = sorted(cls.doing.items())
+        if not lanes:
+            return f"{head} {Fore.LIGHTBLACK_EX}│ preparando{Style.RESET_ALL}"
+        # Every running target gets an equal share of the line, so none disappears.
+        budget = max(12, (room - 3 * (len(lanes) - 1)) // len(lanes))
+        rendered = []
+        for target, info in lanes:
+            clock = f"[{cls.short_clock(time.monotonic() - info['since'])}]"
+            text = f"{cls.host(target)} » {info['what']}" + (f" {info['progress']}" if info.get("progress") else "")
+            if len(text) + len(clock) + 1 > budget:
+                text = text[:max(1, budget - len(clock) - 2)] + "…"
+            rendered.append(f"{Fore.CYAN}{text}{Style.RESET_ALL} {Fore.LIGHTBLACK_EX}{clock}{Style.RESET_ALL}")
+        return f"{head} {Fore.LIGHTBLACK_EX}│{Style.RESET_ALL} " + f" {Fore.LIGHTBLACK_EX}│{Style.RESET_ALL} ".join(rendered)
+
+    @classmethod
+    def stamp(cls) -> str:
+        cls.last_output = time.monotonic()
+        return f"{Fore.LIGHTBLACK_EX}{cls.elapsed()}{Style.RESET_ALL} "
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def visible_len(text: str) -> int:
+    return len(_ANSI.sub("", text))
+
+
+_NMAP_TIMING = re.compile(r"(\w+(?: \w+){0,3}) Timing: About ([\d.]+)% done(?:; ETC: [\d:]+ \((\d+:\d{2}:\d{2}) remaining\))?")
+_FFUF_PROGRESS = re.compile(r":: Progress: \[(\d+)/(\d+)\] :: Job \[\d+/\d+\] :: (\d+) req/sec :: Duration: \[([\d:]+)\] :: Errors: (\d+)")
+
+
+def compact_number(value: int) -> str:
+    return f"{value / 1_000_000:.1f}M" if value >= 1_000_000 else f"{value / 1000:.1f}k" if value >= 1000 else str(value)
+
+
+def tool_progress_from_text(text: str) -> str:
+    """Progress printed by Nmap (--stats-every) or FFUF; empty when the chunk has none.
+
+    A substring test gates each regex, so ordinary output (MB of results) costs
+    a single linear scan and never reaches the regex engine.
+    """
+    matches = list(_FFUF_PROGRESS.finditer(text)) if ":: Progress: [" in text else []
+    if matches:
+        done, total, rate, _duration, errors = matches[-1].groups()
+        percent = int(done) * 100 // max(1, int(total))
+        remaining = (int(total) - int(done)) / max(1, int(rate))
+        errors_text = f" | {errors} errores" if errors != "0" else ""
+        return (f"{percent}% {compact_number(int(done))}/{compact_number(int(total))} {rate}r/s "
+                f"~{ScanStatus.short_clock(remaining)}{errors_text}")
+    matches = list(_NMAP_TIMING.finditer(text)) if " Timing: About " in text else []
+    if matches:
+        phase, percent, remaining = matches[-1].groups()
+        phase = phase.strip().lower().replace(" scan", "")
+        eta = f" ~{remaining[2:] if remaining.startswith('0:') else remaining}" if remaining else ""
+        return f"{phase} {float(percent):.0f}%{eta}"
+    return ""
+
+
+def tool_progress_from_nuclei(stats: dict[str, Any]) -> str:
+    """Nuclei -stats-json line: percent, requests, rate and matches."""
+    try:
+        percent = int(float(stats.get("percent", 0)))
+        requests, total = int(stats.get("requests", 0)), int(stats.get("total", 0))
+        rate, matched = int(float(stats.get("rps", 0))), int(stats.get("matched", 0))
+    except (TypeError, ValueError):
+        return ""
+    matched_text = f" | {matched} match" if matched else ""
+    return f"{percent}% {compact_number(requests)}/{compact_number(total)} req {rate}r/s{matched_text}"
+
+
+class LiveBar:
+    """One status line pinned under the log in interactive terminals.
+
+    Events are printed above it (the line is cleared and redrawn), so the log
+    scrolls normally and the bar never mixes with it. Redirected output (files,
+    pipes, CI) gets a periodic status line instead of control characters.
+    """
+
+    enabled = bool(getattr(sys.stdout, "isatty", lambda: False)())
+    visible = False
+
+    @classmethod
+    def clear(cls) -> None:
+        if cls.visible:
+            sys.stdout.write("\r\x1b[2K")
+            cls.visible = False
+
+    @classmethod
+    def draw(cls) -> None:
+        if not cls.enabled:
+            return
+        width = max(40, shutil.get_terminal_size((140, 24)).columns - 1)
+        sys.stdout.write("\r\x1b[2K" + ScanStatus.bar(width))
+        sys.stdout.flush()
+        cls.visible = True
+
+    @classmethod
+    def stop(cls) -> None:
+        cls.clear()
+        cls.enabled = False
+        sys.stdout.flush()
+
+
+def emit(*lines: str) -> None:
+    """Print log lines above the live bar."""
+    LiveBar.clear()
+    for line in lines:
+        print(line)
+    sys.stdout.flush()
+    if LiveBar.enabled:
+        LiveBar.draw()
+
+
+_COMMAND_LINE = re.compile(r"^[\w.-]+ comando(?: \[[^\]]*\])?:", re.I)
+
+
 class Console:
+    verbose = False
+    _last_heartbeat: dict[str, tuple[float, int]] = {}
+    _last_tool_line = 0.0
+
     @staticmethod
     def banner() -> None:
         print(
@@ -771,48 +1013,102 @@ class Console:
 {Fore.YELLOW}        [ SCAN TITAN :: WALL-BREACH VULNERABILITY ENGINE ]
 {Fore.CYAN}        [ ZERO-TOUCH | RECON | DAST | NMAP | NUCLEI | EVIDENCE ]
 {Fore.MAGENTA}        [ SCAN TITAN COMMUNITY | TATAKAE | ⚔️ v22.6.1 ⚔️ ]
+{Fore.LIGHTBLACK_EX}        [*] evento  [+] terminado  [!] aviso  [VULN] hallazgo  |  C/A/M/B = critica/alta/media/baja
 """
         )
 
     @staticmethod
     def phase(message: str) -> None:
-        print(f"\n{Fore.BLUE}{HEADER_SEPARATOR}")
-        print(f"{Fore.BLUE}  {message}")
-        print(f"{Fore.BLUE}{HEADER_SEPARATOR}{Style.RESET_ALL}", flush=True)
+        if message.startswith("MODULE: "):
+            # One line per module: the live bar already shows what runs and for how long.
+            name = message.split(": ", 1)[1]
+            ScanStatus.activity = name
+            emit(f"{ScanStatus.stamp()}{Fore.BLUE}{Style.BRIGHT}[>]{Style.RESET_ALL} {Fore.BLUE}modulo {name}{Style.RESET_ALL}")
+            return
+        title = message.split(": ", 1)[1] if message.startswith("TARGET: ") else message
+        rule = "─" * max(10, 70 - visible_len(title))
+        emit("",
+             f"{Fore.LIGHTRED_EX}{Style.BRIGHT}┌─[ {'OBJETIVO' if message.startswith('TARGET: ') else 'FASE'} ]─ "
+             f"{Fore.WHITE}{title} {Fore.LIGHTRED_EX}{rule}{Style.RESET_ALL}",
+             f"{Fore.LIGHTRED_EX}└─{Style.RESET_ALL} {Fore.LIGHTBLACK_EX}{ScanStatus.elapsed()} | objetivos "
+             f"{ScanStatus.targets_done}/{ScanStatus.targets_total} | {sum(ScanStatus.severities.values())} vulns"
+             f"{Style.RESET_ALL}")
+        ScanStatus.stamp()
 
     @staticmethod
     def step(message: str) -> None:
-        print(f"{Fore.CYAN}[*] {message}{Style.RESET_ALL}", flush=True)
+        if not Console.verbose and _COMMAND_LINE.match(message):
+            return  # full commands stay in External_Tools_Observability / jsonl
+        emit(f"{ScanStatus.stamp()}{Fore.CYAN}[*]{Style.RESET_ALL} {message}")
 
     @staticmethod
     def heartbeat(module: str, detail: str, tested: int, found: int) -> None:
-        print(
-            f"{Fore.CYAN}[~] {module:<18} probadas={tested:<5} hallazgos={found:<4} "
-            f"{clean_text(detail, 90)}{Style.RESET_ALL}",
-            flush=True,
-        )
+        """Module progress: the bar shows it live; the log only gets new hits (or a slow breadcrumb)."""
+        now = time.monotonic()
+        last_at, last_found = Console._last_heartbeat.get(module, (0.0, 0))
+        new_hits = found > last_found
+        breadcrumb = (not LiveBar.enabled) and now - last_at >= 30.0
+        if not (new_hits or breadcrumb):
+            return
+        Console._last_heartbeat[module] = (now, found)
+        hits = f"{Fore.LIGHTGREEN_EX}{found} hallazgo(s){Style.RESET_ALL}" if found else "0 hallazgos"
+        emit(f"{ScanStatus.stamp()}{Fore.CYAN}[~]{Style.RESET_ALL} {module:<18} {tested:>6} pruebas | {hits} | "
+             f"{Fore.LIGHTBLACK_EX}{clean_text(detail, 90)}{Style.RESET_ALL}")
+
+    @staticmethod
+    def tool_heartbeat(tool: str, elapsed: float, detail: str) -> None:
+        """External process alive: live bar in a terminal, a line per minute in redirected logs."""
+        if LiveBar.enabled:
+            return
+        now = time.monotonic()
+        if now - Console._last_tool_line < 60.0:
+            return
+        Console._last_tool_line = now
+        emit(f"{ScanStatus.stamp()}{Fore.CYAN}[~]{Style.RESET_ALL} {tool:<18} activo {ScanStatus.clock(elapsed)}  "
+             f"{Fore.LIGHTBLACK_EX}{clean_text(detail, 110)}{Style.RESET_ALL}")
 
     @staticmethod
     def ok(message: str) -> None:
-        print(f"{Fore.GREEN}[+] {message}{Style.RESET_ALL}", flush=True)
+        emit(f"{ScanStatus.stamp()}{Fore.GREEN}[+]{Style.RESET_ALL} {message}")
 
     @staticmethod
     def warn(message: str) -> None:
-        print(f"{Fore.YELLOW}[!] {message}{Style.RESET_ALL}", flush=True)
+        emit(f"{ScanStatus.stamp()}{Fore.YELLOW}[!] {message}{Style.RESET_ALL}")
 
     @staticmethod
     def error(message: str) -> None:
-        print(f"{Fore.RED}[x] {message}{Style.RESET_ALL}", flush=True)
+        emit(f"{ScanStatus.stamp()}{Fore.RED}{Style.BRIGHT}[x] {message}{Style.RESET_ALL}")
+
+    @staticmethod
+    def pulse(percent: float = 0.0, paused: bool = False) -> None:
+        """Status line for redirected output (the terminal uses the live bar instead)."""
+        ScanStatus.paused = paused
+        if LiveBar.enabled:
+            return
+        emit(f"{ScanStatus.stamp()}{Fore.LIGHTMAGENTA_EX}[=]{Style.RESET_ALL} "
+             + _ANSI.sub("", ScanStatus.bar(200)) + f" | avance {percent:.0f}%")
+
+    @staticmethod
+    def final_summary() -> None:
+        LiveBar.stop()
+        total = sum(ScanStatus.severities.values())
+        lines = ["", f"{Fore.LIGHTGREEN_EX}{Style.BRIGHT}┌─[ ESCANEO TERMINADO ]─ {ScanStatus.elapsed()} "
+                     f"{'─' * 44}{Style.RESET_ALL}",
+                 f"{Fore.LIGHTGREEN_EX}│{Style.RESET_ALL} objetivos {ScanStatus.targets_done}/{ScanStatus.targets_total}"
+                 f"   vulnerabilidades reportadas en esta ejecucion: {total}",
+                 f"{Fore.LIGHTGREEN_EX}│{Style.RESET_ALL} {ScanStatus.vulns()}"]
+        lines += [f"{Fore.LIGHTGREEN_EX}│{Style.RESET_ALL}   {Fore.LIGHTBLACK_EX}{clean_text(target, 60)}: {count}{Style.RESET_ALL}"
+                  for target, count in ScanStatus.by_target.most_common(10)]
+        lines.append(f"{Fore.LIGHTGREEN_EX}└{'─' * 72}{Style.RESET_ALL}")
+        emit(*lines)
 
     @staticmethod
     def finding(finding: Finding) -> None:
         if not getattr(finding, "manual_command", ""):
             finding.manual_command = build_manual_command(finding)
         if finding.severity == "Info":
-            print(
-                f"{Fore.WHITE}[INFO] {category_label_es(finding.category)}: "
-                f"{translate_visible_text(finding.title)}{Style.RESET_ALL}"
-            )
+            emit(f"{ScanStatus.stamp()}{Fore.WHITE}[i] {category_label_es(finding.category)}: "
+                 f"{translate_visible_text(finding.title)}{Style.RESET_ALL}")
             return
         color = {
             "Critical": Fore.LIGHTRED_EX,
@@ -820,56 +1116,33 @@ class Console:
             "Medium": Fore.YELLOW,
             "Low": Fore.CYAN,
         }.get(finding.severity, Fore.WHITE)
-        print(f"\n{color}{REPORT_SEPARATOR}")
-        print(
-            f"{color}HALLAZGO CONFIRMADO | "
-            f"{severity_label_es(finding.severity).upper():<8} | "
-            f"{translate_visible_text(finding.title)}"
-        )
-        print(f"{color}{REPORT_SEPARATOR}{Style.RESET_ALL}")
-        fields = [
-            ("Vulnerability ID", finding.canonical_id),
-            ("Category", finding.category),
-            ("Target", finding.target),
-            ("URL", finding.url),
-            ("Endpoint", finding.endpoint),
-            ("Param", finding.param),
-            ("Method", finding.method),
+        ScanStatus.add_finding(finding.severity, finding.target)
+        number = sum(ScanStatus.severities.values())
+        bar = f"{color}{Style.BRIGHT}┃{Style.RESET_ALL}"
+        pad = " " * 9
+        lines = ["", f"{ScanStatus.stamp()}{color}{Style.BRIGHT}[VULN #{number}] "
+                     f"{severity_label_es(finding.severity).upper()}{Style.RESET_ALL} "
+                     f"{Style.BRIGHT}{translate_visible_text(finding.title)}{Style.RESET_ALL}  {ScanStatus.vulns()}"]
+        facts = [
+            ("Objetivo", finding.target),
+            ("URL", finding.url or finding.endpoint),
+            ("Parametro", " ".join(part for part in (finding.method, finding.param) if part)),
             ("Payload", finding.payload),
-            ("HTTP", finding.status),
-            ("Size", finding.size),
-            ("Time", finding.elapsed),
-            ("Evidence", finding.evidence),
-            ("Detected By", ", ".join(finding.correlated_sources or [finding.source])),
-            ("CWE", finding.cwe),
-            ("OWASP", finding.owasp),
-            ("CVSS", finding.cvss),
-            ("Impact", finding.impact),
-            ("Remediation", finding.remediation or finding.recommendation),
-            ("Manual Test", finding.manual_command),
-            ("Confidence", finding.confidence),
-            ("Evidence Strength", finding.evidence_strength),
-            ("False Positive Risk", finding.false_positive_risk),
-            ("Source", finding.source),
-            ("Fingerprint", finding.fingerprint[:16]),
+            ("Evidencia", translate_visible_text(clean_text(finding.evidence, 320))),
+            ("Clasificacion", " | ".join(part for part in (
+                finding.cwe, clean_text(finding.owasp, 40), f"CVSS {finding.cvss}" if finding.cvss else "",
+                f"confianza {confidence_label_es(finding.confidence)}" if finding.confidence else "",
+                f"motor {', '.join(finding.correlated_sources or [finding.source])}") if part)),
+            ("Verificar", finding.manual_command),
+            ("ID", finding.canonical_id),
         ]
-        for label, value in fields:
+        for label, value in facts:
             if value in ("", None):
                 continue
-            limit = 1800 if label in {"Evidence", "Impact", "Remediation"} else 700
-            if label == "Manual Test":
-                display_value = clean_text(value, limit)
-            elif label == "Category":
-                display_value = category_label_es(value)
-            elif label == "Confidence":
-                display_value = confidence_label_es(value)
-            elif label == "Evidence Strength":
-                display_value = evidence_strength_label_es(value)
-            elif label == "False Positive Risk":
-                display_value = false_positive_risk_label_es(value)
-            else:
-                display_value = translate_visible_text(value)
-            print(f"  {field_label_es(label):<24}: {clean_text(display_value, limit)}")
+            limit = 900 if label == "Verificar" else 400
+            lines.append(f"{pad}{bar} {Fore.LIGHTBLACK_EX}{label:<13}{Style.RESET_ALL} {clean_text(value, limit)}")
+        lines.append("")
+        emit(*lines)
 
 
 class RuntimeControl:
@@ -1476,6 +1749,13 @@ class RuntimeConfig:
             3600 if self.full_power else zap_cfg.get("active_timeout_seconds", 1800),
             1800,
         )
+        # The active scan keeps running past active_timeout_seconds while it is
+        # still progressing (status or requests), up to active_max_seconds; the
+        # progress watchdog stops it only when it is really stalled.
+        self.zap_active_max_timeout = max(self.zap_active_timeout, self._timeout_value(
+            7200 if self.full_power else zap_cfg.get("active_max_seconds", 3600), 3600) or 0)
+        self.zap_threads_per_host = max(1, min(int(zap_cfg.get("threads_per_host", 6 if self.full_power else 4) or 4), 10))
+        self.zap_max_rule_minutes = max(0, int(zap_cfg.get("max_rule_minutes", 15 if self.full_power else 8) or 0))
         self.zap_max_seed_urls = int(500 if self.full_power else (zap_cfg.get("max_seed_urls", 160) or 160))
         self.zap_max_alerts = int(
             max(4000, int(zap_cfg.get("max_alerts", 2000) or 2000)) if self.full_power
@@ -2669,6 +2949,14 @@ class ExternalTools:
                     findings.extend(await self.run_zap(ctx))
             except Exception as exc:
                 Console.warn(f"Orquestacion ZAP fallida: {exc}")
+            # ZAP's spiders usually find parameterized URLs the first Nuclei pass
+            # never saw; fuzz only those new inputs with the DAST templates.
+            if (self.config.policy.enable_nuclei and not self.config.runtime_control.finish_requested
+                    and self.config.external_profile_enabled("nuclei", "dast_scan")):
+                try:
+                    findings.extend(await self.run_nuclei(ctx, dast_only=True))
+                except Exception as exc:
+                    Console.warn(f"Nuclei DAST posterior a ZAP fallido: {exc}")
         else:
             Console.warn("ZAP deshabilitado por politica")
         return findings
@@ -3073,7 +3361,8 @@ class ExternalTools:
             "json",
             "-o",
             str(export_path),
-            "-s",
+            # Without -s FFUF prints its progress (done/total, req/s) on stderr for the live bar;
+            # results are still read from the JSON export.
         ]
         Console.step(f"FFUF iniciado para fuzzing de rutas -> {ctx.target.url}")
         Console.step(f"FFUF comando: {self._format_command(cmd)}")
@@ -3222,11 +3511,26 @@ class ExternalTools:
             Console.warn("Nmap omitido: no hay perfiles habilitados en config.yaml")
             return []
         network_profile_complete = False
+        open_services: list[dict[str, Any]] | None = None
         for name, cmd, export_path in profiles:
             await self.config.runtime_control.wait_if_paused()
             if self.config.runtime_control.finish_requested:
                 Console.warn(f"Perfil Nmap omitido por finalizacion ordenada: {name}")
                 break
+            if name in {"ssl_tls_surface", "vulners_cvss"} and open_services is not None:
+                # The base pass already knows what is open: aim the dedicated
+                # profiles at those services instead of a fixed port list, so
+                # TLS on 4443/5001 or versioned SSH/MySQL are not missed.
+                ports = self._nmap_profile_ports(name, open_services)
+                if not ports:
+                    reason = ("sin puertos TLS abiertos en el perfil base" if name == "ssl_tls_surface"
+                              else "sin servicios con producto/version en el perfil base")
+                    Console.ok(f"Nmap {name} omitido: {reason}")
+                    ctx.recon.setdefault('external_coverage', []).append({
+                        'tool': 'nmap', 'profile': name, 'state': 'completed', 'reason': reason,
+                        'covered_by': 'network_vulnerability_scan'})
+                    continue
+                cmd = self._nmap_with_ports(cmd, ports)
             if name == "http_slowloris_check" and network_profile_complete and not self.config.full_power:
                 Console.ok("Nmap http-slowloris-check cubierto por el perfil vuln/safe base")
                 ctx.recon.setdefault('external_coverage', []).append({
@@ -3248,6 +3552,9 @@ class ExternalTools:
             if self.config.telemetry:
                 self.config.telemetry.external_start("nmap", name, nmap_target, cmd)
             profile_timeout = self.config.external_profile_timeout("nmap", name, self.config.nmap_timeout)
+            if "--stats-every" not in cmd:
+                # Nmap reports "About N% done; ETC" every 10 s: shown live, no extra traffic.
+                cmd = [cmd[0], "--stats-every", "10s", *cmd[1:]]
             stdout, stderr, timed_out, returncode, duration = await self._run_command(cmd, profile_timeout)
             if timed_out:
                 Console.warn(f"Timeout en perfil Nmap: {name}")
@@ -3264,6 +3571,8 @@ class ExternalTools:
                 network_profile_complete = (
                     returncode == 0 and not timed_out and '<nmaprun' in xml_text
                 )
+                if network_profile_complete:
+                    open_services = self._nmap_open_services(xml_text)
             state = 'partial' if timed_out or returncode != 0 or '<nmaprun' not in xml_text else 'completed'
             reason = ''
             if name == 'udp_services' and re.search(
@@ -3301,6 +3610,51 @@ class ExternalTools:
             )
             await asyncio.sleep(2.0)
         return findings
+
+    TLS_SERVICE_NAMES = {"https", "ssl", "imaps", "pop3s", "smtps", "ldaps", "ftps", "https-alt"}
+    TLS_COMMON_PORTS = {443, 465, 636, 853, 989, 990, 993, 995, 3269, 4443, 5001, 5986, 6443, 7443, 8443, 9443, 10443}
+
+    @staticmethod
+    def _nmap_open_services(xml_text: str) -> list[dict[str, Any]]:
+        """Open TCP services of a completed Nmap XML run."""
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError:
+            return []
+        services = []
+        for port in root.findall(".//port"):
+            state = port.find("state")
+            if state is None or state.get("state") != "open" or port.get("protocol", "tcp") != "tcp":
+                continue
+            service = port.find("service")
+            attrs = dict(service.attrib) if service is not None else {}
+            try:
+                number = int(port.get("portid", "0"))
+            except ValueError:
+                continue
+            services.append({"port": number, "name": attrs.get("name", ""), "tunnel": attrs.get("tunnel", ""),
+                             "product": attrs.get("product", ""), "version": attrs.get("version", "")})
+        return services
+
+    def _nmap_profile_ports(self, profile: str, services: list[dict[str, Any]]) -> str:
+        if profile == "ssl_tls_surface":
+            ports = {item["port"] for item in services
+                     if item.get("tunnel") == "ssl" or str(item.get("name", "")).lower() in self.TLS_SERVICE_NAMES
+                     or "ssl" in str(item.get("name", "")).lower() or item["port"] in self.TLS_COMMON_PORTS}
+        else:
+            # vulners correlates CPE/version: only services with an identified product help.
+            ports = {item["port"] for item in services if item.get("product")}
+        return ",".join(str(port) for port in sorted(ports))
+
+    @staticmethod
+    def _nmap_with_ports(cmd: list[str], ports: str) -> list[str]:
+        updated = list(cmd)
+        if "-p" in updated:
+            updated[updated.index("-p") + 1] = ports
+        if "--script-timeout" not in updated and "-oX" in updated:
+            index = updated.index("-oX")
+            updated[index:index] = ["--script-timeout", "180s"]
+        return updated
 
     def _nmap_ports_for(self, ctx: ScanContext, base_ports: str) -> str:
         intervals: list[tuple[int, int]] = []
@@ -3342,20 +3696,34 @@ class ExternalTools:
                 merged.append([start, end])
         return ",".join(str(start) if start == end else f"{start}-{end}" for start, end in merged)
 
-    async def run_nuclei(self, ctx: ScanContext, *, network_only: bool = False) -> list[Finding]:
+    async def run_nuclei(self, ctx: ScanContext, *, network_only: bool = False,
+                         dast_only: bool = False) -> list[Finding]:
         binary = self._resolve_binary("nuclei", "nuclei")
         if not binary:
             Console.warn("Nuclei no encontrado en PATH")
             ctx.recon.setdefault('external_coverage', []).append({'tool': 'nuclei', 'state': 'unavailable'})
             return []
         await self._ensure_nuclei_templates_fresh(binary, ctx)
-        profiles = [
-            item
-            for item in self._nuclei_profiles(binary, ctx)
-            if self.config.external_profile_enabled("nuclei", item[0])
-        ]
+        built = self._nuclei_profiles(binary, ctx)
+        # Target lists are temporary inputs; the exact command stays in the observability log.
+        target_lists = {Path(cmd[cmd.index("-l") + 1]) for _name, cmd, _out in built if "-l" in cmd}
+        profiles = [item for item in built if self.config.external_profile_enabled("nuclei", item[0])]
+        try:
+            return await self._run_nuclei_profiles(ctx, profiles, network_only=network_only, dast_only=dast_only)
+        finally:
+            for path in target_lists:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+
+    async def _run_nuclei_profiles(self, ctx: ScanContext, profiles: list[tuple[str, list[str], Path]], *,
+                                   network_only: bool = False, dast_only: bool = False) -> list[Finding]:
         if network_only:
             profiles = [item for item in profiles if item[0] == 'network_services_scan']
+        if dast_only:
+            # Follow-up pass: only parameterized URLs found after the first run (ZAP spider).
+            profiles = [item for item in profiles if item[0] == 'dast_scan']
+            if not profiles:
+                return []
         profiles.sort(key=lambda item: {
             'vulnerability_scan': 0, 'cve_scan': 1, 'network_services_scan': 2,
             'dast_scan': 3, 'conservative_scan': 4}.get(item[0], 5))
@@ -3606,8 +3974,11 @@ class ExternalTools:
                 'alerts_capped': ctx.recon.get('zap_alerts_capped', False),
                 'rule_inventory': ctx.recon.get('zap_rule_inventory', {}),
             })
+            pending_rules = (stages.get('ascan') or {}).get('pending_rules') or []
             partial_reason = (
                 f"El escaneo activo de ZAP se detuvo en {active_progress}% ({active_stop_reason})."
+                + (f" Reglas sin completar ({len(pending_rules)}): {', '.join(pending_rules[:12])}"
+                   + ("..." if len(pending_rules) > 12 else "") if pending_rules else "")
                 if not active_completed
                 else ("Cobertura ZAP parcial; revisar etapas y limite de alertas." if not complete else "")
             )
@@ -3761,10 +4132,40 @@ class ExternalTools:
             temporary.replace(path)
         return alerts
 
+    async def _zap_scan_requests(self, scan_id: str) -> int | None:
+        """Requests sent so far by an active scan: liveness even when % does not move."""
+        with contextlib.suppress(Exception):
+            payload = await self._zap_api('ascan/view/scans', timeout=10)
+            for scan in payload.get('scans', []) or []:
+                if str(scan.get('id')) == str(scan_id):
+                    return int(scan.get('reqCount') or 0)
+        return None
+
+    async def _zap_pending_rules(self, scan_id: str) -> list[str]:
+        """Active-scan rules that did not complete (reported when the scan is stopped)."""
+        pending: list[str] = []
+        with contextlib.suppress(Exception):
+            payload = await self._zap_api('ascan/view/scanProgress', {'scanId': scan_id}, timeout=15)
+            for entry in payload.get('scanProgress', []) or []:
+                if not isinstance(entry, dict):
+                    continue
+                for host in entry.get('HostProcess', []) or []:
+                    plugin = host.get('Plugin') if isinstance(host, dict) else None
+                    if isinstance(plugin, list) and len(plugin) >= 4 and str(plugin[3]) not in {'Complete', 'Skipped'}:
+                        pending.append(f'{plugin[0]} ({plugin[3]})')
+        return pending[:80]
+
     async def _zap_poll_scan(self, ctx: ScanContext, component: str, scan_id: str,
                              timeout: int) -> tuple[int, str]:
-        deadline = self._external_deadline(timeout)
+        active = component == 'ascan'
+        hard_limit = timeout
+        if active and int(timeout or 0) > 0:
+            hard_limit = max(int(timeout), int(getattr(self.config, 'zap_active_max_timeout', 0) or 0))
+        soft_deadline = self._external_deadline(timeout)
+        deadline = self._external_deadline(hard_limit)
         progress = -1
+        requests_seen = -1
+        extended = False
         changed = time.monotonic()
         checkpoint_at = 0.0
         reason = 'timeout'
@@ -3780,7 +4181,19 @@ class ExternalTools:
                 if current > progress:
                     changed = time.monotonic()
                     progress = current
-                ctx.heartbeat(f'zap_{component}', f'{progress}%', progress, 0)
+                if active:
+                    requests = await self._zap_scan_requests(scan_id)
+                    if requests is not None and requests > requests_seen:
+                        if requests_seen >= 0:
+                            changed = time.monotonic()
+                        requests_seen = requests
+                    if not extended and soft_deadline is not None and not self._deadline_open(soft_deadline):
+                        extended = True
+                        Console.step(f"ZAP activo supera {timeout}s y sigue avanzando ({progress}%, "
+                                     f"{max(0, requests_seen)} peticiones): continua hasta "
+                                     f"{self._timeout_text(hard_limit)} mientras progrese")
+                label = f'{progress}%' + (f' {requests_seen} req' if active and requests_seen >= 0 else '')
+                ctx.heartbeat(f'zap_{component}', label, progress, 0)
                 if time.monotonic() >= checkpoint_at:
                     await self._zap_checkpoint(ctx, 'running')
                     checkpoint_at = time.monotonic() + 15
@@ -3793,11 +4206,19 @@ class ExternalTools:
                 await asyncio.sleep(2)
             return max(0, progress), reason
         finally:
+            pending: list[str] = []
             if reason != 'completed':
+                if active:
+                    pending = await self._zap_pending_rules(scan_id)
                 with contextlib.suppress(Exception):
                     await self._zap_api(f'{component}/action/stop', {'scanId': scan_id}, timeout=5)
             ctx.recon['_zap_running'].pop(component, None)
-            ctx.recon.setdefault('zap_stages', {})[component] = {'state': reason, 'progress': max(0, progress)}
+            stage: dict[str, Any] = {'state': reason, 'progress': max(0, progress)}
+            if active:
+                stage.update(requests=max(0, requests_seen), extended=extended, hard_limit=hard_limit)
+                if pending:
+                    stage['pending_rules'] = pending
+            ctx.recon.setdefault('zap_stages', {})[component] = stage
 
     def _resolve_zap_binary(self) -> str | None:
         resolved = self._resolve_binary("zap", "zap.bat")
@@ -4238,8 +4659,22 @@ class ExternalTools:
         await self._zap_checkpoint(ctx, 'passive_checkpoint')
         return remaining
 
+    async def _zap_tune_active_scan(self) -> None:
+        """More threads per host and a per-rule cap: one slow rule must not consume the whole budget."""
+        options = {
+            'ascan/action/setOptionThreadPerHost': getattr(self.config, 'zap_threads_per_host', 4),
+            'ascan/action/setOptionMaxRuleDurationInMins': getattr(self.config, 'zap_max_rule_minutes', 8),
+            'ascan/action/setOptionMaxScanDurationInMins': 0,
+        }
+        for endpoint, value in options.items():
+            try:
+                await self._zap_api(endpoint, {'Integer': str(int(value))}, timeout=10)
+            except Exception as exc:
+                Console.warn(f"ZAP no acepto {endpoint.rsplit('/', 1)[-1]}={value}: {clean_text(exc, 120)}")
+
     async def _zap_active_scan(self, ctx: ScanContext, url: str) -> tuple[int, bool, int, str]:
         Console.step(f"Analisis activo ZAP iniciado -> {url}")
+        await self._zap_tune_active_scan()
         context_id = ctx.recon.get('_zap_context_id')
         params = {"recurse": "true", "inScopeOnly": "true", "contextId": context_id}
         scan: dict[str, Any] = {}
@@ -5060,8 +5495,8 @@ class ExternalTools:
                 pass
         if not items:
             for line in stdout.splitlines():
-                clean = line.strip()
-                if clean and not clean.startswith("["):
+                clean = _ANSI.sub("", line).strip().split(" ", 1)[0] if line.strip() else ""
+                if clean and not clean.startswith(("[", ":")):
                     items.append({"input": {"FUZZ": clean}, "status": 200, "url": urllib.parse.urljoin(self._origin_url(ctx.target.url), clean)})
                     if len(items) >= self.MAX_FFUF_RECON_HITS:
                         break
@@ -5258,16 +5693,13 @@ class ExternalTools:
                         output_bytes = int(stream_stats.get("stdout", 0)) + int(stream_stats.get("stderr", 0))
                         idle_seconds = max(0.0, now - float(stream_stats.get("last_activity", started)))
                         mode = "sin limite" if deadline is None else f"limite={hard_timeout}s"
-                        detail = (
-                            f"proceso externo activo | {mode} | salida={output_bytes}b | "
-                            f"sin_salida={idle_seconds:.0f}s"
-                        )
+                        detail = f"{mode} | salida={output_bytes}b | sin_salida={idle_seconds:.0f}s"
                         if Path(cmd[0]).stem.lower() == 'nuclei':
                             detail += f" | peticiones={stream_stats['request_count']}"
                         last_output = clean_text(stream_stats.get("last_output", ""), 90)
                         if last_output:
                             detail = f"{detail} | ultimo={last_output}"
-                        Console.heartbeat(Path(cmd[0]).name, detail, int(elapsed), output_bytes)
+                        Console.tool_heartbeat(Path(cmd[0]).stem, elapsed, detail)
                         if self.config.telemetry:
                             self.config.telemetry.external_heartbeat(
                                 process.pid,
@@ -5336,8 +5768,9 @@ class ExternalTools:
                     last_line = chunk.decode(errors="replace").strip().splitlines()
                     if last_line:
                         stats["last_output"] = last_line[-1]
+                    text_chunk = chunk.decode(errors='replace')
                     pending_key = f'_progress_pending_{channel}'
-                    pending = str(stats.get(pending_key, '')) + chunk.decode(errors='replace')
+                    pending = str(stats.get(pending_key, '')) + text_chunk
                     lines = pending.split('\n')
                     stats[pending_key] = lines.pop()[-16384:]
                     for line in lines:
@@ -5349,6 +5782,13 @@ class ExternalTools:
                         if count > stats.get('request_count', -1):
                             stats['request_count'] = count
                             stats['last_progress'] = time.monotonic()
+                        stats['progress'] = tool_progress_from_nuclei(progress)
+                    parsed = tool_progress_from_text(text_chunk)
+                    if parsed:
+                        stats['progress'] = parsed
+                        stats['last_progress'] = time.monotonic()
+                    if stats.get('progress'):
+                        ScanStatus.set_progress(str(stats['progress']))
                 buffer.extend(chunk)
                 excess = len(buffer) - self.MAX_EXTERNAL_OUTPUT_BYTES
                 if excess > 0:
@@ -6186,6 +6626,11 @@ class ExternalTools:
             candidates.extend(ctx.recon.get(key, []) or [])
         urls: list[str] = []
         seen: set[tuple[str, str, tuple[str, ...]]] = set()
+        # URLs already fuzzed in this target scan (first pass) are not repeated.
+        for done in ctx.recon.get('_nuclei_dast_done', []) or []:
+            parsed_done = urllib.parse.urlsplit(str(done))
+            seen.add((parsed_done.netloc.lower(), parsed_done.path.lower(), tuple(sorted(
+                {name for name, _ in urllib.parse.parse_qsl(parsed_done.query, keep_blank_values=True)}))))
         for item in candidates:
             raw = self._zap_url_from_recon_item(ctx, item)
             if isinstance(item, dict):
@@ -6377,6 +6822,8 @@ class ExternalTools:
             ))
         dast_urls = self._nuclei_param_urls(ctx)
         if dast_urls:
+            ctx.recon['_nuclei_dast_done'] = sorted(set(ctx.recon.get('_nuclei_dast_done', [])) | set(dast_urls))
+        if dast_urls:
             dast_list = target_list.with_name(target_list.stem + '_dast.txt')
             dast_list.write_text("\n".join(dast_urls) + "\n", encoding="utf-8")
             dast_output = self._external_report_path("nuclei", f"nuclei_out_{slug}_{stamp}_dast.jsonl")
@@ -6391,6 +6838,14 @@ class ExternalTools:
                 dast_output,
             ))
         return profiles
+
+    @staticmethod
+    def _nuclei_fuzzed_param(original_url: str, matched_url: str) -> str:
+        """Query parameter whose value Nuclei changed (older builds omit fuzzing_parameter)."""
+        before = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(original_url).query, keep_blank_values=True))
+        after = urllib.parse.parse_qsl(urllib.parse.urlsplit(matched_url).query, keep_blank_values=True)
+        changed = [name for name, value in after if before.get(name) != value]
+        return changed[0] if len(changed) == 1 else ""
 
     def _parse_nuclei(self, ctx: ScanContext, export_path: Path, stdout: str) -> list[Finding]:
         findings, _parser_error = self._parse_nuclei_with_status(ctx, export_path, stdout)
@@ -6451,23 +6906,35 @@ class ExternalTools:
                 evidence_parts.append(f"MatchedAt={locations[0]}")
             if len(locations) > 1:
                 evidence_parts.append(f"AffectedLocations={clean_text(locations, 800)}")
-            findings.append(
-                Finding(
-                    target=ctx.target.display,
-                    category="External",
-                    severity=severity,
-                    title=f"Nuclei: {info.get('name') or item.get('template-id') or 'finding'}",
-                    url=locations[0] if locations else item.get("host") or ctx.target.url,
-                    endpoint=item.get("template-id", ""),
-                    # DAST results name the fuzzed parameter; it lets the
-                    # independent injection replay target the same input.
-                    param=str(item.get("fuzzing_parameter") or ""),
-                    method=str(item.get("fuzzing_method") or ""),
-                    evidence=" | ".join(evidence_parts),
-                    source=f"nuclei:{item.get('template-id', 'unknown')}",
-                    confidence="medium",
-                )
+            fuzzing = bool(item.get("is_fuzzing_result")) or "\\dast\\" in str(item.get("template-path", "")) \
+                or "/dast/" in str(item.get("template-path", ""))
+            param = str(item.get("fuzzing_parameter") or "")
+            matched_url = locations[0] if locations else str(item.get("host") or ctx.target.url)
+            original_url = str(item.get("url") or "")
+            if fuzzing and not param and str(item.get("fuzzing_position") or "query") == "query":
+                param = self._nuclei_fuzzed_param(original_url, matched_url)
+            finding = Finding(
+                target=ctx.target.display,
+                category="External",
+                severity=severity,
+                title=f"Nuclei: {info.get('name') or item.get('template-id') or 'finding'}",
+                url=matched_url,
+                endpoint=item.get("template-id", ""),
+                # DAST results name the fuzzed parameter; it lets the
+                # independent injection replay target the same input.
+                param=param,
+                method=str(item.get("fuzzing_method") or ""),
+                evidence=" | ".join(evidence_parts) + (" | Fuzzing=DAST" if fuzzing else ""),
+                source=f"nuclei:{item.get('template-id', 'unknown')}",
+                confidence="medium",
             )
+            if fuzzing:
+                # Fuzzing templates only run with -dast and must start from the
+                # original URL; replaying the matched URL without it loads nothing.
+                finding.manual_command = (
+                    f"nuclei -u {powershell_quote(original_url or matched_url)} -id "
+                    f"{powershell_quote(str(item.get('template-id', '')))} -dast -jsonl -duc -nc")
+            findings.append(finding)
         Console.ok(f"Nuclei parseado: {len(findings)} hallazgo(s)")
         return findings, parser_error
 
@@ -6957,6 +7424,7 @@ class ScanTitan:
     async def run(self) -> int:
         control_task = asyncio.create_task(self.config.runtime_control.keyboard_loop())
         resource_task: asyncio.Task[None] | None = None
+        bar_task: asyncio.Task[None] | None = None
         try:
             self.telemetry.phase("target_loading", "carga de targets sin limpieza implicita")
             targets = TargetLoader(self.config).load()
@@ -6966,6 +7434,9 @@ class ScanTitan:
                 self.telemetry.finish("no_targets")
                 return 2
             audit_id = self.config.ensure_audit_id()
+            ScanStatus.reset(len(targets))
+            Console.verbose = bool(self.config.verbose_startup)
+            bar_task = asyncio.create_task(self._status_bar_loop(), name="scan-titan-status-bar")
             self.telemetry.start(targets, self.config)
             if self.version_config.get('enabled', True) and self.version_config.get('auto_update', False):
                 try:
@@ -7016,6 +7487,8 @@ class ScanTitan:
             results = await asyncio.gather(
                 *(self._scan_target_guarded(target, target_semaphore, http_semaphore) for target in targets)
             )
+            bar_task.cancel()
+            LiveBar.stop()
             valid_results = [item for item in results if item]
             if valid_results:
                 self.reporter.write_history(valid_results, now_text())
@@ -7033,6 +7506,7 @@ class ScanTitan:
             self.telemetry.phase("dashboard", "generacion de dashboard HTML")
             await self.generate_html_dashboard()
             self.telemetry.finish("finished")
+            Console.final_summary()
             return 0
         except KeyboardInterrupt:
             self.telemetry.finish("interrupted")
@@ -7045,6 +7519,9 @@ class ScanTitan:
             self.telemetry.finish("failed")
             raise
         finally:
+            if bar_task is not None:
+                bar_task.cancel()
+            LiveBar.stop()
             if resource_task is not None:
                 resource_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -7054,21 +7531,26 @@ class ScanTitan:
             with contextlib.suppress(asyncio.CancelledError):
                 await control_task
 
+    PULSE_SECONDS = 30.0
+
+    async def _status_bar_loop(self) -> None:
+        """Redraw the pinned status line once per second (terminal only)."""
+        while LiveBar.enabled:
+            ScanStatus.paused = self.config.runtime_control.is_paused
+            LiveBar.draw()
+            await asyncio.sleep(1.0)
+
     async def _resource_loop(self) -> None:
-        last_console = 0.0
+        last_pulse = time.monotonic()
         while True:
             sample = await asyncio.to_thread(self.resource_sampler.sample)
             self.telemetry.resource_sample(sample)
             now = time.monotonic()
-            if sample.get("available") and now - last_console >= 10.0:
-                Console.step(
-                    "Recursos Scan Titan: "
-                    f"CPU={float(sample.get('cpu_percent') or 0.0):.1f}% "
-                    f"RAM={float(sample.get('ram_mb') or 0.0):.1f} MB "
-                    f"procesos={int(sample.get('process_count') or 0)} "
-                    f"hijos={int(sample.get('child_process_count') or 0)}"
-                )
-                last_console = now
+            if now - last_pulse >= self.PULSE_SECONDS:
+                # CPU/RAM stay in the monitor and the runtime JSON; the CLI shows the scan itself.
+                Console.pulse(float(self.telemetry.state.get("global_percent") or 0.0),
+                              paused=self.config.runtime_control.is_paused)
+                last_pulse = now
             await asyncio.sleep(2.0)
 
     async def _scan_target_guarded(
@@ -7425,13 +7907,14 @@ class ScanTitan:
                 "waiting": max(0, ctx.http.requests_waiting - active),
                 "seconds_without_response": round(now - max(started, ctx.http.last_completed_at), 1),
             }
-            status = "en pausa" if self.config.runtime_control.is_paused else "en curso"
+            status = "en pausa" if self.config.runtime_control.is_paused else "sigue probando"
             detail = (
-                f"{status} | {now - started:.0f}s | HTTP terminadas={stats['completed']} "
-                f"activas={active} en espera={stats['waiting']} | "
-                f"ultima respuesta hace {stats['seconds_without_response']:.0f}s"
+                f"{status} | {stats['completed']} respuestas HTTP | "
+                f"{active} activas | ultima hace {stats['seconds_without_response']:.0f}s"
             )
-            Console.step(f"{module}: {detail}")
+            if now - ScanStatus.last_output >= 12.0:
+                # Only when the console has been quiet: proof the module is alive, not noise.
+                Console.tool_heartbeat(module, now - started, detail)
             self.telemetry.module_activity(
                 module, detail, stats,
                 target=getattr(getattr(ctx, 'target', None), 'display', None),
@@ -7801,6 +8284,7 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--monitor", action="store_true", help="Abrir monitor live de solo lectura desde el lanzador raiz")
     parser.add_argument("--dashboard", action="store_true", help="Generar dashboard HTML desde reportes existentes")
     parser.add_argument("--health-check", action="store_true", help="Validar estructura, imports y herramientas externas")
+    parser.add_argument("--retest", metavar="IDS", help="Reprobar hallazgos registrados: IDs STV separados por coma, all o target=<texto> (lanzador raiz)")
     return parser
 
 

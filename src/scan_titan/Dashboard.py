@@ -770,8 +770,23 @@ def generar_dashboard(df: pd.DataFrame) -> None:
     print(f"[+] DASHBOARD v{DASHBOARD_VERSION} GENERADO: {output.resolve()} | activos={model['meta']['active']} historicos={model['meta']['not_seen']}")
 
 
+def generar_exportaciones() -> None:
+    """SARIF, DefectDojo and Excel exports from the same state as the Daily."""
+    try:
+        from exports import write_all
+
+        result = write_all(Path(CARPETA_REPORTES) / "scan_titan_state.json", Path(CARPETA_REPORTES), DASHBOARD_VERSION)
+    except Exception as exc:  # exports never block the dashboard
+        print(f"[!] Exportaciones omitidas: {exc}")
+        return
+    if result:
+        print(f"[+] EXPORTACIONES: {result.get('vulnerabilities', 0)} vulnerabilidades y {result.get('pending', 0)} por validar "
+              f"-> SARIF, DefectDojo y Excel en {CARPETA_REPORTES}" + (f" | {result['excel_error']}" if result.get('excel_error') else ""))
+
+
 def main() -> int:
     generar_dashboard(obtener_dataframe())
+    generar_exportaciones()
     return 0
 
 

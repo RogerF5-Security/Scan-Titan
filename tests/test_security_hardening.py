@@ -160,6 +160,42 @@ class DailyServerSandboxTests(unittest.TestCase):
                 server.server_close()
 
 
+class VersionCheckCommandTests(unittest.TestCase):
+    """History-only: version_check_command (versions v2) replaces version_replay."""
+
+    HOSTILE = ('https://t.example/a”;New-Item PWN1;“',
+               "https://t.example/a’;New-Item PWN2;‘",
+               'https://t.example/lib.js?$(New-Item PWN3)',
+               "https://t.example/a';touch PWN4;'")
+    SOURCES = ('header', 'javascript_hash', 'javascript_content')
+
+    def test_url_is_quoted_on_windows(self):
+        from version_intelligence import version_check_command
+        with patch('version_intelligence.os.name', 'nt'), patch('modules.common.os.name', 'nt'):
+            for url in self.HOSTILE:
+                for source in self.SOURCES:
+                    with self.subTest(url=url, source=source):
+                        cmd = version_check_command(url, '1.2.3', source)
+                        self.assertIn('-- ' + powershell_quote(url), cmd)
+                        self.assertNotIn(f"'{url}'", cmd)
+
+    def test_url_and_pattern_are_quoted_on_posix(self):
+        from version_intelligence import version_check_command
+        with patch('version_intelligence.os.name', 'posix'), patch('modules.common.os.name', 'posix'):
+            for url in self.HOSTILE:
+                for source in self.SOURCES:
+                    with self.subTest(url=url, source=source):
+                        self.assertIn('-- ' + posix_quote(url), version_check_command(url, "1.2.3'", source))
+            cmd = version_check_command('https://t.example/a.js', "1.2.3';id;'", 'javascript_content')
+            self.assertIn(posix_quote(".{0,70}1\\.2\\.3';id;'.{0,30}"), cmd)
+
+    def test_version_pattern_is_a_powershell_literal(self):
+        from version_intelligence import version_check_command
+        with patch('version_intelligence.os.name', 'nt'), patch('modules.common.os.name', 'nt'):
+            cmd = version_check_command('https://t.example/a.js', "1.2.3’;calc;‘", 'javascript_content')
+        self.assertIn(powershell_literal(".{0,70}1\\.2\\.3’;calc;‘.{0,30}"), cmd)
+
+
 class ToolInventoryEscapingTests(unittest.TestCase):
     def test_inventory_source_is_escaped(self):
         source = (Path(__file__).resolve().parents[1] / 'src' / 'scan_titan' / 'Main.py').read_text(encoding='utf-8')

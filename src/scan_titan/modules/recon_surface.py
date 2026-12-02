@@ -313,7 +313,22 @@ class ReconSurfaceModule(VulnerabilityModule):
             parsed = urllib.parse.urlparse(url)
             if parsed.hostname != host:
                 continue
-            params = list(urllib.parse.parse_qs(parsed.query).keys())
+            if tag.name == "form" and str(tag.get("method") or "get").strip().lower() == "get":
+                # A GET form is a parameterized URL: expose its fields so injection
+                # modules and Nuclei DAST test them like any other query string.
+                fields = []
+                for field in tag.find_all(["input", "select", "textarea"]):
+                    name = str(field.get("name") or "").strip()
+                    kind = str(field.get("type") or "").lower()
+                    if name and kind not in {"submit", "button", "image", "reset", "file", "password"}:
+                        fields.append((name, str(field.get("value") or "1")[:60] or "1"))
+                existing = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+                names = {name for name, _ in existing}
+                merged = existing + [(name, value) for name, value in fields if name not in names]
+                if merged:
+                    parsed = parsed._replace(query=urllib.parse.urlencode(merged[:20]))
+                    url = urllib.parse.urlunparse(parsed)
+            params = list(urllib.parse.parse_qs(parsed.query, keep_blank_values=True).keys())
             endpoints.append({"url": url, "params": params})
         return endpoints[:300]
 
