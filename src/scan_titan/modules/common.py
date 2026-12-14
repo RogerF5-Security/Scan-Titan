@@ -853,11 +853,15 @@ def passive_header_command(url: str, spec: dict[str, Any]) -> str:
 def passive_cookie_command(url: str, cookie: str, flags: list[str]) -> str:
     """Print each Set-Cookie of the cookie with the attributes it lacks (or SIN COOKIE)."""
     name = re.escape(cookie) + "=" if cookie else "[^=;\\s]+="
+    # Regex literals are built outside the f-strings: Python 3.11 rejects a
+    # backslash inside an f-string expression (allowed only from 3.12).
+    flag_prefix = "(?i);\\s*("
+    cookie_pattern = _ps_single("(?i)^Set-Cookie:\\s*" + name)
     checks = "; ".join(
-        f"if ($l.Line -notmatch {_ps_single('(?i);\\s*(' + flag + ')')}) {{ $m += {_ps_single(flag.split('|')[0].split('=')[0])} }}"
+        f"if ($l.Line -notmatch {_ps_single(flag_prefix + flag + ')')}) {{ $m += {_ps_single(flag.split('|')[0].split('=')[0])} }}"
         for flag in flags)
     return (f"$r = curl.exe -k -sS --max-time 20 -D - -o NUL {powershell_quote(url)}; "
-            f"$c = $r | Select-String -Pattern {_ps_single('(?i)^Set-Cookie:\\s*' + name)}; "
+            f"$c = $r | Select-String -Pattern {cookie_pattern}; "
             f"if (-not $c) {{ 'SIN COOKIE: la respuesta no emite {cookie or 'cookies'}; repetir en la ruta que la crea' }} "
             f"else {{ foreach ($l in $c) {{ $m = @(); {checks}; "
             f"if ($m) {{ 'FALTA ' + ($m -join ',') + ': ' + $l.Line }} else {{ 'CORRECTA: ' + $l.Line }} }} }}")
