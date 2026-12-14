@@ -250,6 +250,12 @@ tools:
     passive_timeout_seconds: 120
     active_timeout_seconds: 900
     progress_timeout_seconds: 180
+    # El activo continua tras active_timeout_seconds mientras avance (porcentaje o peticiones),
+    # hasta active_max_seconds. Sin avance durante progress_timeout_seconds se detiene.
+    active_max_seconds: 3600
+    # Hilos por host del escaneo activo (ZAP usa 2 por defecto) y limite por regla en minutos.
+    threads_per_host: 4
+    max_rule_minutes: 8
     max_seed_urls: 20
     # Alertas paginadas por riesgo (High->Info); el tope solo recorta lo de menor riesgo.
     max_alerts: 2000
@@ -258,6 +264,9 @@ tools:
     ajax_spider: true
     ajax_spider_browser: firefox-headless
     ajax_spider_timeout_seconds: 240
+    # Excluye del escaneo activo fuentes, iconos, imagenes y binarios del objetivo: la regla DOM XSS
+    # los abre en Firefox headless y este los guardaba en la carpeta Descargas del usuario.
+    exclude_static_assets: true
     # Importa a ZAP las definiciones OpenAPI/GraphQL descubiertas por api_dast.
     import_api_definitions: true
 
@@ -357,3 +366,12 @@ dashboard:
   default_asset_criticality: "Medio"
   # Opcional: sobreescriba por hostname o IP con Bajo, Medio, Alto o Critico.
   asset_criticality: {}
+
+# Limpieza al iniciar cada escaneo: borra salidas crudas de dias anteriores (Nmap, Nuclei, ZAP,
+# FFUF, logs de procesos, capturas sin hallazgo). Nunca toca los reportes <objetivo>_<fecha>.json
+# que forman el historial del Daily, el estado ni las capturas enlazadas a hallazgos.
+retention:
+  enabled: true
+  keep_days: 0            # 0 = conservar solo las salidas de hoy
+  keep_formal_reports: 7  # informes formales fechados que se conservan
+  log_keep_days: 30       # dias de external_tools.log / observability.jsonl

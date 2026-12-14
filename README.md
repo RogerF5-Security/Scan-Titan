@@ -1,6 +1,6 @@
 # Scan Titan
 
-![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white) [![Licencia MIT](https://img.shields.io/badge/licencia-MIT-22c55e)](LICENSE) [![Build](https://github.com/RogerF5-Security/Scan-Titan/actions/workflows/validacion.yml/badge.svg)](https://github.com/RogerF5-Security/Scan-Titan/actions/workflows/validacion.yml) [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17205/badge)](https://www.bestpractices.dev/projects/17205)
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white) [![Licencia MIT](https://img.shields.io/badge/licencia-MIT-22c55e)](LICENSE) [![Build](https://github.com/RogerF5-Security/Scan-Titan/actions/workflows/validacion.yml/badge.svg)](https://github.com/RogerF5-Security/Scan-Titan/actions/workflows/validacion.yml)
 
 Escáner de vulnerabilidades en Python para Windows y Linux. Reconoce la superficie de un objetivo autorizado y ejecuta pruebas propias junto con Nmap, Nuclei, OWASP ZAP y otras herramientas. Después valida cada hallazgo con controles comparativos y entrega evidencia reproducible. Mantiene además un histórico para comparar cómo evolucionan las vulnerabilidades en el tiempo.
 
@@ -221,6 +221,8 @@ Por defecto se escriben en `audit_reports/`:
 | `Scan_Titan_Findings_DefectDojo.json` | Formato «Generic Findings Import» de DefectDojo |
 | `retest_<fecha>.json` | Resultado de cada reprueba |
 | `external reports/` | Salidas crudas de ZAP, wafw00f, Nuclei y Nmap (`reporting.external_reports_dir`) |
+
+**Retención:** al iniciar cada escaneo se borran las salidas crudas de días anteriores: Nmap, Nuclei, ZAP, FFUF, logs de procesos, sesiones de ZAP y capturas que ya no enlaza ningún hallazgo. Los reportes `<objetivo>_<fecha>.json`, que forman el historial del Daily, el estado y las capturas de hallazgos no se tocan. Se configura en `retention` de `config/config.yaml`; `python main.py --cleanup --dry-run` muestra qué se borraría y `--cleanup` lo aplica sin escanear.
 
 SARIF y DefectDojo solo incluyen vulnerabilidades con prueba; lo que está «Por validar» no genera tickets. Los descartes del analista se excluyen de todas las exportaciones.
 

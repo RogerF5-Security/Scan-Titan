@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+from types import SimpleNamespace
 import html
 import ipaddress
 import json
@@ -53,6 +54,9 @@ from modules.common import (
     SEVERITY_ORDER,
     Target,
     build_manual_command,
+    NMAP_PSEUDO_SOURCES,
+    finding_guidance,
+    verification_catalog,
     canonical_vulnerability_family,
     canonical_vulnerability_id,
     category_label_es,
@@ -73,6 +77,7 @@ from modules.common import (
 )
 from evidence_manager import EvidenceManager
 from version_intelligence import VersionAuditor, VersionCatalog
+from download_guard import DownloadGuard, static_asset_regex
 from external_recon import (
     ExternalCommandQueue,
     httpx_command,
@@ -95,6 +100,7 @@ from service_exposure import (
     UDP_PORTS,
     UDP_SCRIPTS,
     classify_script,
+    classify_script_all,
     classify_service,
     finding_kwargs,
 )
@@ -866,7 +872,7 @@ class ScanStatus:
         host = re.sub(r"^https?://", "", str(target)).split("/")[0]
         if re.fullmatch(r"[\d.:]+", host):
             return host
-        # First label is enough to tell targets apart in the bar (fac, facsec, portal...).
+        # First label is enough to tell targets apart in the bar (app, api, portal...).
         return host.split(".")[0][:18] if host.count(".") >= 2 else host[:18]
 
     @classmethod
@@ -1766,6 +1772,9 @@ class RuntimeConfig:
         # JavaScript reach the site tree before the active scan.
         self.zap_ajax_spider = self._bool_config(zap_cfg.get("ajax_spider", True))
         self.zap_ajax_spider_browser = str(zap_cfg.get("ajax_spider_browser", "firefox-headless") or "firefox-headless")
+        # Fonts, icons and binaries are excluded from the active scan: the DOM XSS
+        # rule opens them in a real browser, which saves them to Downloads.
+        self.zap_exclude_static_assets = self._bool_config(zap_cfg.get("exclude_static_assets", True))
         self.zap_ajax_spider_timeout = max(30, int(
             600 if self.full_power else (zap_cfg.get("ajax_spider_timeout_seconds", 240) or 240)))
         self.zap_import_api_definitions = self._bool_config(zap_cfg.get("import_api_definitions", True))
@@ -1776,6 +1785,8 @@ class RuntimeConfig:
         self.skip_external = bool(args.skip_external or self.policy.skip_external)
         self.allow_cloud_ssrf = self.policy.allow_cloud_ssrf
         self.config_data = config_data
+        retention_cfg = config_data.get("retention", {})
+        self.retention = retention_cfg if isinstance(retention_cfg, dict) else {}
         knowledge_cfg = config_data.get("knowledge_base", {})
         if not isinstance(knowledge_cfg, dict):
             knowledge_cfg = {}
@@ -2245,6 +2256,25 @@ class StateStore:
             sources = record.get("correlated_sources") or [record.get("source")]
             if isinstance(sources, str):
                 sources = [item.strip() for item in sources.split(",")]
+            guidance = finding_guidance(str(record.get("rule_id") or ""))
+            if guidance:
+                record["cwe"] = guidance.get("cwe", record.get("cwe", ""))
+                record["impact"] = guidance.get("impact", record.get("impact", ""))
+                record["remediation"] = record["recommendation"] = guidance.get("remediation", record.get("remediation", ""))
+                record["owasp"] = normalize_owasp_2025("", cwe=record["cwe"], category=record.get("category", ""),
+                                                       title=record.get("title", ""))
+            command = str(record.get("manual_command") or "")
+            catalog = verification_catalog()
+            passive_family = any(record.get("rule_id") in catalog.get(key, {})
+                                 for key in ("header_checks", "cookie_checks", "nmap_checks"))
+            if (re.search(r'--script "(?:%s)"' % "|".join(map(re.escape, NMAP_PSEUDO_SOURCES)), command)
+                    or '-id "ldap-anonymous-login-detect"' in command
+                    or (passive_family and not command.startswith(("$r = curl.exe", "nmap ")))):
+                # Commands saved before the fix passed a Scan Titan label to --script and Nmap aborted.
+                record["manual_command"] = build_manual_command(SimpleNamespace(
+                    url=record.get("last_url", ""), target=record.get("target", ""), endpoint=record.get("endpoint", ""),
+                    method="", param="", payload="", title=record.get("title", ""), category=record.get("category", ""),
+                    source=record.get("source", ""), evidence=record.get("last_evidence", "")))
             record["correlated_sources"] = list(dict.fromkeys(str(item) for item in sources if str(item).strip()))
             fingerprint = vulnerability_occurrence_key(record, asset)
             record["fingerprint"] = fingerprint
@@ -3810,6 +3840,9 @@ class ExternalTools:
         ready = False
         ctx.recon['_zap_export_path'] = str(export_path)
         ctx.recon['_zap_cached_alerts'] = []
+        # ZAP's DOM XSS rule and AJAX spider drive a real browser that saves
+        # fonts/favicons/PDFs of the target into the user's Downloads folder.
+        download_guard = DownloadGuard({urllib.parse.urlparse(ctx.target.url).hostname or ''})
         Console.step(f"Integracion ZAP iniciada: modo={mode} -> {ctx.target.url}")
         if self.config.telemetry:
             self.config.telemetry.external_start("zap", mode, ctx.target.display, command_label)
@@ -4058,6 +4091,7 @@ class ExternalTools:
             for component, scan_id in ctx.recon.pop('_zap_running', {}).items():
                 with contextlib.suppress(Exception):
                     await self._zap_api(f'{component}/action/stop', {'scanId': scan_id}, timeout=5)
+            await self._zap_restore_scan_exclusions(ctx)
             context_name = ctx.recon.pop('_zap_context_name', '')
             if context_name:
                 with contextlib.suppress(Exception):
@@ -4068,6 +4102,46 @@ class ExternalTools:
                         await self._terminate_process(zap_process)
                 elif self.config.zap_shutdown_after_scan:
                     await self._zap_shutdown(zap_process)
+            self._zap_quarantine_downloads(ctx, download_guard, slug, stamp)
+
+    def _zap_quarantine_downloads(self, ctx: ScanContext, guard: DownloadGuard, slug: str, stamp: str) -> None:
+        """Move browser downloads triggered by ZAP out of the user's Downloads folder."""
+        try:
+            dest = self.external_reports_dir / f"zap_browser_downloads_{slug}_{stamp}"
+            moved = guard.quarantine(dest)
+        except Exception as exc:  # never let hygiene break the scan
+            Console.warn(f"No se pudieron revisar las descargas del navegador de ZAP: {clean_text(exc, 160)}")
+            return
+        if moved:
+            ctx.recon['zap_browser_downloads'] = moved
+            Console.warn(
+                f"Navegador de ZAP descargo {len(moved)} archivo(s) del objetivo en Descargas; "
+                f"movidos fuera de Descargas a {dest}")
+
+    async def _zap_exclude_static_assets(self, ctx: ScanContext) -> None:
+        """Keep the active scan (and its DOM XSS browser) off fonts, icons and binaries."""
+        if not getattr(self.config, 'zap_exclude_static_assets', True):
+            return
+        regex = static_asset_regex(self._origin_url(ctx.target.url))
+        try:
+            current = await self._zap_api('ascan/view/excludedFromScan', timeout=10)
+            existing = current.get('excludedFromScan', []) if isinstance(current, dict) else []
+            if regex in existing:
+                return
+            await self._zap_api('ascan/action/excludeFromScan', {'regex': regex}, timeout=10)
+            ctx.recon['_zap_scan_exclusion'] = {'regex': regex, 'previous': list(existing)}
+        except Exception as exc:
+            Console.warn(f"ZAP no acepto la exclusion de recursos estaticos: {clean_text(exc, 160)}")
+
+    async def _zap_restore_scan_exclusions(self, ctx: ScanContext) -> None:
+        """Remove only our exclusion so a shared ZAP instance keeps its own list."""
+        saved = ctx.recon.pop('_zap_scan_exclusion', None)
+        if not saved:
+            return
+        with contextlib.suppress(Exception):
+            await self._zap_api('ascan/action/clearExcludedFromScan', timeout=10)
+            for regex in saved.get('previous', []):
+                await self._zap_api('ascan/action/excludeFromScan', {'regex': regex}, timeout=10)
 
     async def _zap_rule_inventory(self, ctx: ScanContext) -> None:
         rules = await self._zap_api('pscan/view/scanners', timeout=10)
@@ -4675,6 +4749,7 @@ class ExternalTools:
     async def _zap_active_scan(self, ctx: ScanContext, url: str) -> tuple[int, bool, int, str]:
         Console.step(f"Analisis activo ZAP iniciado -> {url}")
         await self._zap_tune_active_scan()
+        await self._zap_exclude_static_assets(ctx)
         context_id = ctx.recon.get('_zap_context_id')
         params = {"recurse": "true", "inScopeOnly": "true", "contextId": context_id}
         scan: dict[str, Any] = {}
@@ -6210,10 +6285,13 @@ class ExternalTools:
                     script_notes.append(
                         f"{profile} {port_id}/{protocol} {script_id}: {clean_text(output, 350)}"
                     )
-                    exposure = classify_script(script_id, output)
-                    if exposure:
-                        findings.append(self._exposure_finding(
-                            ctx, port_id, protocol, service_text, f"nmap:{script_id}", output, exposure))
+                    exposures = classify_script_all(script_id, output)
+                    implicit_tls = (service is not None and service.get("tunnel") == "ssl") or port_id in {"636", "3269"}
+                    exposures = [meta for meta in exposures if not (meta.get("plaintext_only") and implicit_tls)]
+                    if exposures:
+                        for exposure in exposures:
+                            findings.append(self._exposure_finding(
+                                ctx, port_id, protocol, service_text, f"nmap:{script_id}", output, exposure))
                         continue
                     finding = self._nmap_script_finding(
                         ctx=ctx,
@@ -6928,6 +7006,33 @@ class ExternalTools:
                 source=f"nuclei:{item.get('template-id', 'unknown')}",
                 confidence="medium",
             )
+            classification = info.get("classification") or {}
+            cwe_ids = [str(item).upper() for item in (classification.get("cwe-id") or []) if str(item).strip()]
+            cve_ids = [str(item).upper() for item in (classification.get("cve-id") or []) if str(item).strip()]
+            # Template metadata is specific to the check; generic CWE-1035/OWASP placeholders are not.
+            useful_cwe = next((cwe for cwe in cwe_ids if cwe not in {"CWE-1035", "CWE-937", "CWE-1104"}), "")
+            if useful_cwe:
+                finding.cwe = useful_cwe
+            score = classification.get("cvss-score")
+            if isinstance(score, (int, float)) and 0 < float(score) <= 10:
+                finding.cvss = f"{float(score):.1f}"
+            if not finding_guidance(canonical_vulnerability_family(finding)):
+                if info.get("description"):
+                    finding.impact = clean_text(info.get("description"), 900)
+                if info.get("remediation"):
+                    finding.remediation = finding.recommendation = clean_text(info.get("remediation"), 900)
+            references = [str(ref) for ref in (info.get("reference") or []) if str(ref).startswith("http")][:3]
+            tags = {str(tag).lower() for tag in (info.get("tags") or [])} if isinstance(info.get("tags"), list) \
+                else {tag.strip().lower() for tag in str(info.get("tags") or "").split(",")}
+            extra = []
+            if cve_ids:
+                extra.append(f"CVE={','.join(cve_ids)}")
+            if "kev" in tags:
+                extra.append("CISA KEV=explotacion activa conocida")
+            if references:
+                extra.append(f"Referencias={' '.join(references)}")
+            if extra:
+                finding.evidence = clean_text(f"{finding.evidence} | {' | '.join(extra)}", 1500)
             if fuzzing:
                 # Fuzzing templates only run with -dast and must start from the
                 # original URL; replaying the matched URL without it loads nothing.
@@ -7289,6 +7394,15 @@ class FindingScorer:
             self._apply_one(finding)
 
     def _apply_one(self, finding: Finding) -> None:
+        guidance = finding_guidance(canonical_vulnerability_family(finding))
+        if guidance:
+            # The family decides CWE, impact and remediation: engines often attach a
+            # generic CWE whose text belongs to another problem (e.g. TLS ciphers on
+            # a self-signed certificate, "patch the version" on LDAP anonymous bind).
+            finding.cwe = guidance.get("cwe", finding.cwe)
+            finding.impact = guidance.get("impact", finding.impact)
+            finding.remediation = finding.recommendation = guidance.get("remediation", finding.remediation)
+            finding.owasp = ""
         haystack = " ".join([finding.category, finding.title, finding.source, finding.evidence]).lower()
         for needles, cwe, owasp, cvss, recommendation in self.RULES:
             if any(needle in haystack for needle in needles):
@@ -7434,6 +7548,7 @@ class ScanTitan:
                 self.telemetry.finish("no_targets")
                 return 2
             audit_id = self.config.ensure_audit_id()
+            self._apply_retention()
             ScanStatus.reset(len(targets))
             Console.verbose = bool(self.config.verbose_startup)
             bar_task = asyncio.create_task(self._status_bar_loop(), name="scan-titan-status-bar")
@@ -7532,6 +7647,26 @@ class ScanTitan:
                 await control_task
 
     PULSE_SECONDS = 30.0
+
+    def _apply_retention(self) -> None:
+        """Before scanning: delete raw tool outputs of previous days; the Daily history stays."""
+        settings = getattr(self.config, "retention", {}) or {}
+        if not self.config._bool_config(settings.get("enabled", True)):
+            return
+        try:
+            from retention import run_cleanup
+
+            summary = run_cleanup(REPORTS_DIR, Path(self.external.external_reports_dir), STATE_FILE, settings)
+        except Exception as exc:  # cleanup must never block a scan
+            Console.warn(f"Limpieza de salidas antiguas omitida: {clean_text(exc, 160)}")
+            return
+        if summary.get("external_skipped"):
+            Console.warn("Limpieza: external_reports_dir apunta fuera de este proyecto "
+                         f"({summary['external_skipped']}); esa carpeta no se limpia. Revise config.local.yaml.")
+        if summary.get("files") or summary.get("log_lines_trimmed"):
+            failed = f" | {summary['failed']} en uso, se reintentan" if summary.get("failed") else ""
+            Console.ok(f"Limpieza: {summary['files']} archivo(s) de dias anteriores eliminados "
+                       f"({summary['bytes'] / 1_048_576:.1f} MB); historial del Daily intacto{failed}")
 
     async def _status_bar_loop(self) -> None:
         """Redraw the pinned status line once per second (terminal only)."""

@@ -4,7 +4,9 @@ import asyncio
 import hashlib
 import os
 import random
+import json
 import re
+from pathlib import Path
 import shlex
 import time
 import unicodedata
@@ -499,6 +501,11 @@ def canonical_vulnerability_family(finding: Any) -> str:
                                        "server version disclosure", "server header version")),
         ("application-error-disclosure", ("application error disclosure", "divulgaci&&error de aplicaci", "divulgacion de error")),
         ("framework-debug-enabled", ("django debug configuration", "debug mode enabled", "laravel debug mode", "werkzeug debugger", "symfony profiler", "debug toolbar")),
+        ("ssh-weak-algorithms", ("ssh server offers legacy or weak", "algoritmos ssh debiles", "ssh weak algorithm")),
+        ("ssh-weak-host-key", ("ssh weak host key", "clave de host ssh debil")),
+        ("http-to-https-not-enforced", ("http to https redirect not enforced", "redireccion http a https no forzada")),
+        ("ldap-anonymous-access", ("ldap anonymous login", "ldap acepta consultas anonimas", "ldap anonymous bind")),
+        ("ldap-cleartext", ("ldap sin cifrado", "ldap without starttls", "ldap starttls not")),
         ("log-file-exposure", ("exposed log/debug content", "contenido de log/debug expuesto", "log expuesto",
                                "publicly accessible access-log", "access-log file", "error-log file")),
         ("git-exposure", ("/.git", "http-git", "git repository exposure")),
@@ -532,6 +539,8 @@ def canonical_vulnerability_family(finding: Any) -> str:
 
 
 SERVICE_SCOPED_FAMILIES = {
+    "ldap-anonymous-access",
+    "ldap-cleartext",
     "cors-arbitrary-origin",
     "hsts-missing",
     "csp-missing",
@@ -565,6 +574,10 @@ def canonical_vulnerability_id(finding: Any) -> str:
     endpoint = str(_finding_value(finding, "endpoint", "") or "")
     parsed = urllib.parse.urlparse(url if "://" in url else "")
     port = parsed.port or (443 if parsed.scheme == "https" else 80 if parsed.scheme == "http" else "")
+    if not port and "://" not in url:
+        # Network engines report host:port (Nuclei javascript/tcp templates).
+        host_port = re.search(r":(\d{1,5})(?:/|$)", url)
+        port = host_port.group(1) if host_port else ""
     if not port:
         endpoint_port = re.search(r"\b(\d{1,5})(?:/(?:tcp|udp))?\b", endpoint, flags=re.IGNORECASE)
         port = endpoint_port.group(1) if endpoint_port else ""
@@ -758,6 +771,139 @@ def posix_quote(value: Any) -> str:
     return shlex.quote(_ps_clean(value))
 
 
+# Scan Titan labels for Nmap evidence that is not an NSE script (version detection,
+# version correlation). Passing them to --script makes Nmap abort.
+NMAP_PSEUDO_SOURCES = {"service-detection", "ssh-version-correlation", "service-exposure", "version-detection"}
+# Safe NSE script (categories default/discovery/safe) that shows the exposed service's own answer.
+NMAP_SERVICE_VERIFY = {
+    "ldap": "ldap-rootdse", "redis": "redis-info", "mongodb": "mongodb-info", "mongod": "mongodb-info",
+    "mysql": "mysql-info", "ms-sql-s": "ms-sql-info", "ms-sql": "ms-sql-info", "memcache": "memcached-info",
+    "memcached": "memcached-info", "vnc": "vnc-info", "ms-wbt-server": "rdp-enum-encryption", "rdp": "rdp-enum-encryption",
+    "ftp": "ftp-anon", "microsoft-ds": "smb-protocols", "netbios-ssn": "smb-protocols", "rsync": "rsync-list-modules",
+    "nfs": "nfs-showmount", "rpcbind": "nfs-showmount", "couchdb": "couchdb-databases", "docker": "docker-version",
+    "amqp": "amqp-info", "snmp": "snmp-info", "telnet": "telnet-encryption", "x11": "x11-access",
+    "oracle-tns": "oracle-tns-version", "cassandra": "cassandra-info", "java-rmi": "rmi-dumpregistry",
+    "rmiregistry": "rmi-dumpregistry", "jdwp": "jdwp-version", "ssh": "ssh2-enum-algos",
+}
+
+
+def nmap_service_command(host: str, port: str, protocol: str, service: str) -> str:
+    """Version detection on the exact port plus the safe script that shows the service's answer."""
+    udp = protocol.lower() == "udp"
+    script = NMAP_SERVICE_VERIFY.get(service.lower(), "")
+    parts = ["nmap", "-sU" if udp else "", "-sV", "-Pn", f"-p {'U:' if udp else ''}{port}" if port else "",
+             f"--script {powershell_quote(script)} --script-timeout 120s" if script else "", powershell_quote(host)]
+    return " ".join(part for part in parts if part)
+
+
+_VERIFICATION_CATALOG: dict[str, Any] | None = None
+_FINDING_GUIDANCE: dict[str, Any] | None = None
+
+
+def finding_guidance(family: str) -> dict[str, str]:
+    """CWE, impact and remediation for a canonical family (data/finding_guidance.json)."""
+    global _FINDING_GUIDANCE
+    if _FINDING_GUIDANCE is None:
+        path = Path(__file__).resolve().parents[3] / "data" / "finding_guidance.json"
+        try:
+            _FINDING_GUIDANCE = json.loads(path.read_text(encoding="utf-8")).get("families", {})
+        except (OSError, ValueError, AttributeError):
+            _FINDING_GUIDANCE = {}
+    return _FINDING_GUIDANCE.get(family, {})
+
+
+def verification_catalog() -> dict[str, Any]:
+    """Passive verification templates (data/verification_catalog.json); empty if missing."""
+    global _VERIFICATION_CATALOG
+    if _VERIFICATION_CATALOG is None:
+        path = Path(__file__).resolve().parents[3] / "data" / "verification_catalog.json"
+        try:
+            _VERIFICATION_CATALOG = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _VERIFICATION_CATALOG = {}
+    return _VERIFICATION_CATALOG
+
+
+def _ps_single(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def passive_header_command(url: str, spec: dict[str, Any]) -> str:
+    """Fetch headers once and print PRESENTE / AUSENTE / DEBIL with the exact header line."""
+    header = spec["header"]
+    fetch = f"$r = curl.exe -k -sS --max-time 20 -D - -o NUL {powershell_quote(url)}; $st = ($r | Select-String -Pattern '^HTTP/' | Select-Object -Last 1).Line"
+    find = lambda name: f"($r | Select-String -Pattern {_ps_single('^' + re.escape(name) + ':')} | Select-Object -Last 1)"
+    if spec.get("alternative"):
+        return (f"{fetch}; $h = {find(header)}; $a = {find(spec['alternative'])}; "
+                f"if ($h -or ($a -and $a.Line -match {_ps_single(spec['alternative_token'])})) "
+                f"{{ 'PRESENTE: ' + ((@($h.Line, $a.Line) | Where-Object {{ $_ }}) -join ' | ') }} else {{ 'AUSENTE: {header} y {spec['alternative']} {spec['alternative_token']} | ' + $st }}")
+    if spec.get("disclosure"):
+        return (f"{fetch}; $h = {find(header)}; $d = $r | Select-String -Pattern {_ps_single('^(' + spec['disclosure'] + '):')}; "
+                f"if (($h -and $h.Line -match '\\d') -or $d) {{ 'EXPUESTO: ' + (@($h.Line) + @($d | ForEach-Object Line) -join ' | ') }} "
+                f"else {{ 'NO EXPUESTO: ' + $st }}")
+    weak = ""
+    if spec.get("weak_if"):
+        weak = f"elseif ($h.Line -match {_ps_single('(?i)' + spec['weak_if'])}) {{ 'DEBIL: ' + $h.Line }} "
+    elif spec.get("expect"):
+        weak = f"elseif ($h.Line -notmatch {_ps_single('(?i)' + spec['expect'])}) {{ 'DEBIL (sin {spec['expect']}): ' + $h.Line }} "
+    return (f"{fetch}; $h = {find(header)}; if (-not $h) {{ 'AUSENTE: {header} | ' + $st }} "
+            f"{weak}else {{ 'PRESENTE: ' + $h.Line }}")
+
+
+def passive_cookie_command(url: str, cookie: str, flags: list[str]) -> str:
+    """Print each Set-Cookie of the cookie with the attributes it lacks (or SIN COOKIE)."""
+    name = re.escape(cookie) + "=" if cookie else "[^=;\\s]+="
+    # Regex literals are built outside the f-strings: Python 3.11 rejects a
+    # backslash inside an f-string expression (allowed only from 3.12).
+    flag_prefix = "(?i);\\s*("
+    cookie_pattern = _ps_single("(?i)^Set-Cookie:\\s*" + name)
+    checks = "; ".join(
+        f"if ($l.Line -notmatch {_ps_single(flag_prefix + flag + ')')}) {{ $m += {_ps_single(flag.split('|')[0].split('=')[0])} }}"
+        for flag in flags)
+    return (f"$r = curl.exe -k -sS --max-time 20 -D - -o NUL {powershell_quote(url)}; "
+            f"$c = $r | Select-String -Pattern {cookie_pattern}; "
+            f"if (-not $c) {{ 'SIN COOKIE: la respuesta no emite {cookie or 'cookies'}; repetir en la ruta que la crea' }} "
+            f"else {{ foreach ($l in $c) {{ $m = @(); {checks}; "
+            f"if ($m) {{ 'FALTA ' + ($m -join ',') + ': ' + $l.Line }} else {{ 'CORRECTA: ' + $l.Line }} }} }}")
+
+
+def passive_content_command(url: str, signature: str) -> str:
+    """Fetch the resource and a nonexistent sibling; print EXPUESTO with the matched signature."""
+    parsed = urllib.parse.urlsplit(url)
+    parent = parsed.path.rstrip("/").rsplit("/", 1)[0] if parsed.path.rstrip("/") else ""
+    control = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, f"{parent}/scan-titan-404-control", "", ""))
+    return (f"$b = (curl.exe -k -sS --max-time 20 {powershell_quote(url)}) -join \"`n\"; "
+            f"$c = curl.exe -k -sS -o NUL -w '%{{http_code}}' --max-time 20 {powershell_quote(control)}; "
+            f"$m = [regex]::Match($b, {_ps_single(signature)}, 'IgnoreCase, Multiline'); "
+            f"if ($m.Success) {{ 'EXPUESTO: ' + $m.Value.Trim() + ' | ruta inexistente de control: HTTP ' + $c }} "
+            f"else {{ 'NO EXPUESTO: la respuesta no contiene la firma | ruta inexistente de control: HTTP ' + $c }}")
+
+
+def catalog_command(finding: Any, family: str, url: str, host: str) -> str:
+    catalog = verification_catalog()
+    if not catalog:
+        return ""
+    content = catalog.get("content_checks", {}).get(family)
+    if content and url.startswith(("http://", "https://")):
+        return passive_content_command(url, content["signature"])
+    if family in catalog.get("header_checks", {}) and url.startswith(("http://", "https://")):
+        return passive_header_command(url, catalog["header_checks"][family])
+    if family in catalog.get("cookie_checks", {}) and url.startswith(("http://", "https://")):
+        cookie = str(getattr(finding, "param", "") or "").strip()
+        if not cookie:
+            match = re.search(r"cookie[^:]*:\s*([A-Za-z0-9_.-]+)", str(getattr(finding, "title", "")), re.I)
+            cookie = match.group(1) if match else ""
+        return passive_cookie_command(url, cookie, catalog["cookie_checks"][family])
+    spec = catalog.get("nmap_checks", {}).get(family)
+    if spec and host:
+        haystack = f"{getattr(finding, 'endpoint', '')} {getattr(finding, 'title', '')} {url}"
+        port_match = re.search(r"\b(\d{1,5})/tcp\b", haystack) or re.search(r":(\d{1,5})(?:/|$)", url)
+        port = port_match.group(1) if port_match else ("443" if url.startswith("https://") or not url else "")
+        port_arg = f" -p {port}" if port else ""
+        return f"nmap -sV -Pn{port_arg} --script {powershell_quote(spec['script'])} --script-timeout 120s {powershell_quote(host)}"
+    return ""
+
+
 def build_manual_command(finding: Any) -> str:
     url = str(getattr(finding, "url", "") or "").strip()
     target = str(getattr(finding, "target", "") or "").strip()
@@ -773,6 +919,13 @@ def build_manual_command(finding: Any) -> str:
         url = endpoint
     if not url and target.startswith(("http://", "https://")):
         url = target
+    family = canonical_vulnerability_family(finding)
+    catalog_host = urllib.parse.urlparse(url).hostname if url.startswith(("http://", "https://")) else ""
+    catalog_host = catalog_host or urllib.parse.urlparse(target if "://" in target else f"//{target}").hostname or ""
+    if family in verification_catalog().get("nmap_checks", {}) or not payload:
+        passive = catalog_command(finding, family, url, catalog_host)
+        if passive:
+            return passive
 
     if source.startswith("nmap") or "external/nmap" in category.lower():
         host = urllib.parse.urlparse(url).hostname if url else ""
@@ -780,6 +933,13 @@ def build_manual_command(finding: Any) -> str:
         port_match = re.search(r"\b(\d{1,5})/(tcp|udp)\b", f"{endpoint} {title} {getattr(finding, 'evidence', '')}",
                                re.IGNORECASE)
         exact = source.split(":", 1)[1].strip() if ":" in source else ""
+        if exact.lower() in NMAP_PSEUDO_SOURCES:
+            evidence_text = f"{getattr(finding, 'evidence', '') or ''} {getattr(finding, 'last_evidence', '') or ''} {title}"
+            service = re.search(r"\b\d{1,5}/(?:tcp|udp)\s+open:\s*([\w.-]+)", evidence_text, re.IGNORECASE) \
+                or re.search(r":\s*([\w.-]+)\s*\(\d{1,5}/(?:tcp|udp)\)", title, re.IGNORECASE)
+            return nmap_service_command(host, port_match.group(1) if port_match else "",
+                                        port_match.group(2) if port_match else "tcp",
+                                        service.group(1) if service else "")
         if re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,80}", exact or "", re.IGNORECASE) and exact not in {"vulners"}:
             # Re-run exactly the NSE script that produced the finding, on its port.
             udp = bool(port_match and port_match.group(2).lower() == "udp")
@@ -813,6 +973,11 @@ def build_manual_command(finding: Any) -> str:
         network = bool(re.fullmatch(r"[\w.\[\]:-]+:\d{1,5}", base or "")) and not base.startswith(("http://", "https://"))
         if base and not network and not base.startswith(("http://", "https://")):
             base = f"https://{base}"
+        if template.lower().startswith("ldap-anonymous") and network:
+            # The current template forces StartTLS and reports nothing on servers without it;
+            # an unauthenticated RootDSE query shows the anonymous access itself.
+            ldap_host, _, ldap_port = base.rpartition(":")
+            return nmap_service_command(ldap_host, ldap_port, "tcp", "ldap")
         # Network/javascript templates take host:port; HTTP templates take the URL.
         cmd = f"nuclei -u {powershell_quote(base)} -jsonl -duc -ni -nc"
         if template:

@@ -50,6 +50,30 @@ def run_dashboard() -> int:
     return int(dashboard_main())
 
 
+def run_cleanup_command(argv: list[str]) -> int:
+    """python main.py --cleanup [--dry-run]: same retention the scan applies at start."""
+    import yaml
+    from retention import run_cleanup
+
+    config = yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8")) or {}
+    local = CONFIG_FILE.with_name("config.local.yaml")
+    if local.is_file():
+        config.update(yaml.safe_load(local.read_text(encoding="utf-8")) or {})
+    reports = Path(os.environ["SCAN_TITAN_REPORTS_DIR"])
+    external = (config.get("reporting") or {}).get("external_reports_dir") or "audit_reports/external reports"
+    external_dir = Path(external) if Path(external).is_absolute() else PROJECT_ROOT / external
+    summary = run_cleanup(reports, external_dir, Path(os.environ["SCAN_TITAN_STATE_FILE"]),
+                          config.get("retention") or {}, dry_run="--dry-run" in argv)
+    if summary.get("external_skipped"):
+        print(f"[!] external_reports_dir apunta fuera de este proyecto ({summary['external_skipped']}): "
+              "no se limpia. Revise config/config.local.yaml.")
+    verb = "se eliminarian" if summary["dry_run"] else "eliminados"
+    print(f"[+] Limpieza: {summary['files']} archivo(s) {verb} ({summary['bytes'] / 1_048_576:.1f} MB)"
+          + (f"; {summary.get('log_lines_trimmed', 0)} linea(s) de log recortadas" if not summary["dry_run"] else "")
+          + "; historial del Daily intacto")
+    return 0
+
+
 def run_health_check() -> int:
     health_check = PROJECT_ROOT / "tools" / "health_check.py"
     import runpy
@@ -71,6 +95,8 @@ def main(argv: list[str] | None = None) -> int:
         return serve_daily(Path(os.environ["SCAN_TITAN_DASHBOARD_FILE"]))
     if args and args[0] == "--health-check":
         return run_health_check()
+    if args and args[0] == "--cleanup":
+        return run_cleanup_command(args[1:])
     if args and args[0] == "--retest":
         from retest import main as retest_main
 
