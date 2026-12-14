@@ -1,0 +1,111 @@
+{
+  "schema": 1,
+  "description": "Comandos de verificacion pasiva por familia de hallazgo. Solo peticiones GET/HEAD sin payload o scripts NSE de categoria safe. Cada comando imprime un veredicto explicito con la evidencia que lo justifica. content_checks: firma del contenido expuesto comparada con una ruta inexistente de control; en archivos de entorno solo se muestra el nombre de la variable.",
+  "placeholders": {
+    "url": "URL del hallazgo",
+    "host": "host del objetivo",
+    "port": "puerto del servicio",
+    "header": "cabecera evaluada",
+    "cookie": "nombre de la cookie"
+  },
+  "header_checks": {
+    "hsts-missing": {
+      "header": "Strict-Transport-Security",
+      "weak_if": "max-age=0"
+    },
+    "csp-missing": {
+      "header": "Content-Security-Policy"
+    },
+    "csp-weak": {
+      "header": "Content-Security-Policy",
+      "weak_if": "unsafe-inline|unsafe-eval|\\*"
+    },
+    "clickjacking-protection-missing": {
+      "header": "X-Frame-Options",
+      "alternative": "Content-Security-Policy",
+      "alternative_token": "frame-ancestors"
+    },
+    "x-content-type-options-missing": {
+      "header": "X-Content-Type-Options",
+      "expect": "nosniff"
+    },
+    "referrer-policy-missing": {
+      "header": "Referrer-Policy"
+    },
+    "permissions-policy-missing": {
+      "header": "Permissions-Policy"
+    },
+    "cache-control-weak": {
+      "header": "Cache-Control",
+      "expect": "no-store"
+    },
+    "server-version-disclosure": {
+      "header": "Server",
+      "disclosure": "X-Powered-By|X-AspNet-Version|X-AspNetMvc-Version"
+    }
+  },
+  "cookie_checks": {
+    "cookie-secure-missing": [
+      "Secure"
+    ],
+    "cookie-httponly-missing": [
+      "HttpOnly"
+    ],
+    "cookie-samesite-weak": [
+      "SameSite=Lax|SameSite=Strict"
+    ],
+    "cookie-security-flags-missing": [
+      "Secure",
+      "HttpOnly",
+      "SameSite"
+    ]
+  },
+  "nmap_checks": {
+    "tls-certificate-untrusted": {
+      "script": "ssl-cert",
+      "proof": "Issuer|Not valid after"
+    },
+    "tls-certificate-expired": {
+      "script": "ssl-cert",
+      "proof": "Not valid after"
+    },
+    "weak-tls-protocol": {
+      "script": "ssl-enum-ciphers",
+      "proof": "TLSv1.0|TLSv1.1|SSLv3"
+    },
+    "weak-tls-cipher": {
+      "script": "ssl-enum-ciphers",
+      "proof": "least strength|C$|D$|F$"
+    },
+    "ssh-weak-algorithms": {
+      "script": "ssh2-enum-algos",
+      "proof": "sha1|cbc|diffie-hellman-group1|arcfour"
+    },
+    "ssh-weak-host-key": {
+      "script": "ssh-hostkey",
+      "proof": "1024|ssh-dss"
+    },
+    "ldap-anonymous-access": {
+      "script": "ldap-rootdse",
+      "proof": "namingContexts"
+    },
+    "ldap-cleartext": {
+      "script": "ldap-rootdse",
+      "proof": "supportedExtension"
+    }
+  },
+  "content_checks": {
+    "directory-listing": {
+      "signature": "Index of /[^<\\r\\n]*|<title>Directory listing[^<]*|Directory Listing For [^<\\r\\n]*|\\[To Parent Directory\\]"
+    },
+    "git-exposure": {
+      "signature": "\\[core\\]|repositoryformatversion\\s*=\\s*\\d|ref: refs/heads/\\S+"
+    },
+    "environment-file-exposure": {
+      "signature": "^(APP_KEY|APP_SECRET|SECRET_KEY|DB_PASSWORD|DB_HOST|DATABASE_URL|AWS_SECRET_ACCESS_KEY|MAIL_PASSWORD|REDIS_PASSWORD)(?==)"
+    },
+    "log-file-exposure": {
+      "signature": "^\\S+ \\S+ \\S+ \\[[^\\]]+\\] \"(GET|POST|HEAD|PUT|DELETE) [^\"]{0,120}\"|^\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}:\\d{2}\\S* .{0,20}(ERROR|WARN|WARNING|INFO|DEBUG|CRITICAL)\\b.{0,80}|Traceback \\(most recent call last\\):"
+    }
+  }
+}

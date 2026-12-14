@@ -237,9 +237,9 @@ PROOF = {
     "path-traversal-lfi": re.compile(r"root:x:0:0"),
     "open-redirect": re.compile(r"^location:\s*\S+", re.I | re.M),
     "server-side-template-injection": re.compile(r"\b\d{2,}\b"),
-    "environment-file-exposure": re.compile(r"APP_KEY="),
+    "environment-file-exposure": re.compile(r"^EXPUESTO: APP_KEY", re.M),
     "log-file-exposure": re.compile(r'"GET /item\?id='),
-    "directory-listing": re.compile(r"Index of", re.I),
+    "directory-listing": re.compile(r"^EXPUESTO: Index of", re.I | re.M),
     "cors-arbitrary-origin": re.compile(r"access-control-allow-origin:\s*https?://", re.I),
     "component-advisories": re.compile(r'version="13\.4\.1"'),
 }
@@ -383,8 +383,9 @@ def check_commands(findings: list[dict]) -> list[dict]:
                 output = done.stdout + done.stderr
                 proof = PROOF.get(family)
                 if family in HEADER_FAMILIES or family in COOKIE_FAMILIES:
-                    ok = done.returncode == 0 and re.search(r"^HTTP/\d(?:\.\d)? \d{3}", output, re.M) is not None
-                    reason = "cabeceras obtenidas" if ok else "sin respuesta HTTP"
+                    # The passive command must state the defect itself, not just fetch headers.
+                    ok = done.returncode == 0 and re.search(r"^(AUSENTE|DEBIL|FALTA|EXPUESTO)\b", output, re.M) is not None
+                    reason = "veredicto del defecto impreso" if ok else "sin veredicto AUSENTE/DEBIL/FALTA"
                 elif proof is not None:
                     ok = done.returncode == 0 and bool(proof.search(output))
                     reason = "prueba reproducida" if ok else "la salida no contiene la prueba"

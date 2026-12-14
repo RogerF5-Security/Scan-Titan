@@ -31,6 +31,47 @@ def _meta(title: str, severity: str, cwe: str, cvss: str, impact: str, remediati
     }
 
 
+STARTTLS_OID = "1.3.6.1.4.1.1466.20037"
+WEAK_SASL = ("DIGEST-MD5", "CRAM-MD5", "NTLM", "PLAIN", "LOGIN")
+
+
+def _ldap_rootdse(output: str) -> list[dict[str, str]]:
+    """ldap-rootdse runs without credentials; an answered RootDSE proves anonymous queries.
+
+    Only facts present in the RootDSE are reported. Whether directory entries
+    are readable is a separate test (ldap-search on the naming context), so the
+    first finding says so instead of claiming data exposure.
+    """
+    if "namingContexts:" not in output and "supportedLDAPVersion:" not in output:
+        return []
+    contexts = re.findall(r"namingContexts:\s*(\S[^\r\n]*)", output)
+    sasl = re.findall(r"supportedSASLMechanisms:\s*(\S+)", output)
+    weak = [mechanism for mechanism in sasl if mechanism.upper() in WEAK_SASL]
+    base = contexts[0].strip() if contexts else ""
+    search_hint = (f" Para medir el impacto, comprobar lectura anonima: nmap -Pn -p <puerto> --script ldap-search "
+                   f"--script-args \"ldap.base='{base}',ldap.maxobjects=10\" <objetivo>." if base else "")
+    findings = [_meta(
+        "LDAP acepta consultas anonimas (RootDSE sin credenciales)", "Low", "CWE-287", "3.7 (Low)",
+        "El servidor responde a clientes no autenticados y revela sus contextos de nombres"
+        + (f" ({', '.join(contexts[:3])})" if contexts else "") + ", controles, extensiones y mecanismos SASL"
+        + (f" (incluidos los obsoletos {', '.join(weak)})" if weak else "") + "."
+        + " La lectura de entradas del directorio no queda demostrada con esta prueba." + search_hint,
+        "Exigir autenticacion para todas las operaciones (olcDisallows: bind_anon y olcRequires: authc en OpenLDAP) "
+        "y restringir el puerto a los clientes que lo necesitan.",
+        owasp=OWASP_AUTH, strength="RootDSE returned to an unauthenticated ldap-rootdse query")]
+    if "supportedExtension:" in output and STARTTLS_OID not in output:
+        meta = _meta(
+            "LDAP sin cifrado: StartTLS no anunciado", "Medium", "CWE-319", "5.9 (Medium)",
+            "El RootDSE no anuncia StartTLS (" + STARTTLS_OID + "): los binds simples y los datos del directorio "
+            "viajan en claro por este puerto y pueden capturarse en la ruta.",
+            "Habilitar StartTLS con certificado valido y exigirlo (olcSecurity: tls=1 / minssf), o publicar solo "
+            "LDAPS (636) y cerrar el acceso en claro.",
+            owasp=OWASP_CRYPTO, strength="RootDSE supportedExtension list without the StartTLS OID")
+        meta["plaintext_only"] = "1"  # not applicable on an implicit-TLS (LDAPS) port
+        findings.append(meta)
+    return findings
+
+
 def _ftp_anon(output: str) -> dict[str, str] | None:
     # Plain anonymous login is reported natively by service_access; NSE adds
     # the write-permission evidence that module deliberately never tests.
@@ -287,6 +328,7 @@ SCRIPT_RULES: dict[str, Rule] = {
     "pop3-ntlm-info": _ntlm_info,
     "ssl-known-key": _ssl_known_key,
     # sshv1 is reported by the dedicated ssh_security profile (ssh_audit.py).
+    "ldap-rootdse": _ldap_rootdse,
     "snmp-info": _snmp_info,
     "snmp-sysdescr": _snmp_sysdescr,
     "dns-recursion": _dns_recursion,
@@ -297,7 +339,7 @@ SCRIPT_RULES: dict[str, Rule] = {
 # appended to the base Nmap script expression; none brute-forces or writes.
 EXTRA_SAFE_SCRIPTS = (
     "nfs-showmount", "redis-info", "memcached-info", "mongodb-databases", "couchdb-databases",
-    "rsync-list-modules", "rdp-enum-encryption",
+    "rsync-list-modules", "rdp-enum-encryption", "ldap-rootdse",
 )
 
 # UDP services worth one probe each; scripts are safe/default category only.
@@ -306,15 +348,24 @@ UDP_SCRIPTS = ("dns-recursion,ntp-info,snmp-info,snmp-sysdescr,ipmi-version,ipmi
                "ike-version,nbstat,ms-sql-info,upnp-info")
 
 
-def classify_script(script_id: str, output: str) -> dict[str, str] | None:
-    """Return finding metadata for an exact exposure signature, else None."""
+def classify_script_all(script_id: str, output: str) -> list[dict[str, str]]:
+    """Every finding an exact NSE signature supports (some scripts prove more than one fact)."""
     rule = SCRIPT_RULES.get(str(script_id or "").lower().strip())
     if rule is None or not output:
-        return None
+        return []
     try:
-        return rule(output)
+        result = rule(output)
     except re.error:
-        return None
+        return []
+    if not result:
+        return []
+    return list(result) if isinstance(result, list) else [result]
+
+
+def classify_script(script_id: str, output: str) -> dict[str, str] | None:
+    """Return finding metadata for an exact exposure signature, else None."""
+    results = classify_script_all(script_id, output)
+    return results[0] if results else None
 
 
 # Service names as reported by Nmap -sV (service@name) on an open port.

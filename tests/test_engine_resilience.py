@@ -216,3 +216,316 @@ class ConsoleStatusTests(unittest.TestCase):
             Console.step("Nmap perfil iniciado: ssl_tls_surface -> app.example.com")
         self.assertNotIn("comando", buffer.getvalue())
         self.assertIn("perfil iniciado", buffer.getvalue())
+
+
+class NmapManualCommandTests(unittest.TestCase):
+    def finding(self, source, evidence, title, endpoint):
+        return SimpleNamespace(url="", target="app.example.com", endpoint=endpoint, method="", param="", payload="",
+                               title=title, category="External/Nmap", source=source, evidence=evidence)
+
+    def test_pseudo_source_is_never_passed_as_nse_script(self):
+        from modules.common import build_manual_command
+
+        command = build_manual_command(self.finding(
+            "nmap:service-detection", "389/tcp open: ldap OpenLDAP 2.2.X - 2.3.X (method=probed, conf=10)",
+            "Servicio de datos/administracion accesible desde el origen del escaneo: ldap (389/tcp) en 389/tcp", "389/tcp"))
+        self.assertNotIn("service-detection", command)
+        self.assertIn('-p 389 --script "ldap-rootdse"', command)
+
+    def test_unknown_service_falls_back_to_version_detection_only(self):
+        from modules.common import build_manual_command
+
+        command = build_manual_command(self.finding("nmap:service-detection", "8161/tcp open: unknown",
+                                                    "Servicio accesible: unknown (8161/tcp)", "8161/tcp"))
+        self.assertEqual(command, 'nmap -sV -Pn -p 8161 "app.example.com"')
+
+    def test_real_nse_script_is_still_replayed_exactly(self):
+        from modules.common import build_manual_command
+
+        command = build_manual_command(self.finding("nmap:redis-info", "", "Redis sin autenticacion on 6379/tcp", "6379/tcp"))
+        self.assertIn('--script "redis-info"', command)
+
+    def test_saved_broken_commands_are_rebuilt_on_load(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from Main import StateStore
+
+        record = {"canonical_id": "STV-X", "target": "app.example.com", "asset": "app.example.com", "state": "ACTIVE",
+                  "title": "Servicio de datos/administracion accesible desde el origen del escaneo: ldap (389/tcp) en 389/tcp",
+                  "category": "External/Nmap", "source": "nmap:service-detection", "endpoint": "389/tcp",
+                  "last_evidence": "389/tcp open: ldap OpenLDAP 2.2.X - 2.3.X",
+                  "manual_command": 'nmap -sV -Pn -p 389 --script "service-detection" --script-timeout 120s "app.example.com"'}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            path.write_text(json.dumps({"findings": {"x": record}}), encoding="utf-8")
+            loaded = next(iter(StateStore(path).data["findings"].values()))
+        self.assertIn('--script "ldap-rootdse"', loaded["manual_command"])
+
+
+class LdapRootDseTests(unittest.TestCase):
+    ROOTDSE = ("LDAP Results\n  <ROOT>\n      namingContexts: dc=nodomain\n"
+               "      supportedExtension: 1.3.6.1.4.1.4203.1.11.1\n      supportedLDAPVersion: 3\n"
+               "      supportedSASLMechanisms: SCRAM-SHA-256\n      supportedSASLMechanisms: DIGEST-MD5\n")
+
+    def test_anonymous_rootdse_and_missing_starttls_are_reported(self):
+        from service_exposure import classify_script_all
+
+        titles = [meta["title"] for meta in classify_script_all("ldap-rootdse", self.ROOTDSE)]
+        self.assertEqual(titles, ["LDAP acepta consultas anonimas (RootDSE sin credenciales)",
+                                  "LDAP sin cifrado: StartTLS no anunciado"])
+
+    def test_starttls_or_failed_script_produce_no_false_claim(self):
+        from service_exposure import classify_script_all
+
+        with_starttls = self.ROOTDSE + "      supportedExtension: 1.3.6.1.4.1.1466.20037\n"
+        self.assertEqual(len(classify_script_all("ldap-rootdse", with_starttls)), 1)
+        self.assertEqual(classify_script_all("ldap-rootdse", "ERROR: Script execution failed"), [])
+        # No extension list at all: StartTLS support cannot be judged, so it is not claimed missing.
+        hidden = "LDAP Results\n  <ROOT>\n      namingContexts: dc=corp\n"
+        self.assertEqual(len(classify_script_all("ldap-rootdse", hidden)), 1)
+
+    def test_nuclei_and_nmap_share_identity_and_verification(self):
+        from modules.common import build_manual_command, canonical_vulnerability_id
+
+        common = dict(method="", param="", payload="", target="ldap.example.com", evidence="")
+        nuclei = SimpleNamespace(title="Nuclei: LDAP Anonymous Login - Detect", url="ldap.example.com:389",
+                                 endpoint="ldap-anonymous-login-detect", source="nuclei:ldap-anonymous-login-detect",
+                                 category="External", **common)
+        nmap = SimpleNamespace(title="LDAP acepta consultas anonimas (RootDSE sin credenciales) en 389/tcp", url="",
+                               endpoint="389/tcp", source="nmap:ldap-rootdse", category="External/Nmap", **common)
+        self.assertEqual(canonical_vulnerability_id(nuclei), canonical_vulnerability_id(nmap))
+        self.assertEqual(build_manual_command(nuclei),
+                         'nmap -sV -Pn -p 389 --script "ldap-rootdse" --script-timeout 120s "ldap.example.com"')
+
+
+class VerificationCatalogTests(unittest.TestCase):
+    def build(self, title, category="Headers", url="https://app.example.com/login", **extra):
+        from modules.common import build_manual_command
+
+        values = dict(url=url, target="https://app.example.com", endpoint="/login", method="GET", param="",
+                      payload="", title=title, category=category, source="headers", evidence="")
+        values.update(extra)
+        return build_manual_command(SimpleNamespace(**values))
+
+    def test_header_families_print_an_explicit_verdict(self):
+        command = self.build("HSTS ausente")
+        self.assertIn(r"'^Strict\-Transport\-Security:'", command)
+        self.assertIn("'AUSENTE: Strict-Transport-Security | '", command)
+        self.assertIn("'PRESENTE: '", command)
+
+    def test_weak_and_expected_values_are_judged(self):
+        self.assertIn("DEBIL", self.build("ZAP: CSP: Wildcard Directive"))
+        self.assertIn("DEBIL (sin nosniff)", self.build("X-Content-Type-Options ausente"))
+
+    def test_cookie_command_names_missing_attributes(self):
+        command = self.build("Cookie missing security flags: sessionid", category="Cookies", param="sessionid")
+        self.assertIn("Set-Cookie:", command)
+        self.assertIn("sessionid=", command)
+        self.assertIn("'FALTA '", command)
+        self.assertIn("SIN COOKIE", command)
+
+    def test_tls_findings_use_the_targeted_nse_script(self):
+        command = self.build("Validacion de certificado TLS fallida", category="TLS", url="https://app.example.com:9443/",
+                             endpoint="", source="crypto_tls")
+        self.assertEqual(command, 'nmap -sV -Pn -p 9443 --script "ssl-cert" --script-timeout 120s "app.example.com"')
+
+    def test_injection_with_payload_keeps_its_own_replay(self):
+        command = self.build("Reflected XSS: q", category="XSS", url="https://app.example.com/search?q=1",
+                             param="q", payload="<svg onload=1>", source="xss")
+        self.assertNotIn("AUSENTE", command)
+
+
+class FindingGuidanceTests(unittest.TestCase):
+    def scored(self, title, source, cwe, remediation, category="External"):
+        from Main import FindingScorer
+        from modules.common import Finding
+
+        finding = Finding(target="t", category=category, severity="Medium", title=title, source=source, cwe=cwe,
+                          remediation=remediation, url="https://app.example.com/")
+        FindingScorer().apply([finding])
+        return finding
+
+    def test_family_overrides_generic_cwe_text(self):
+        cert = self.scored("Nuclei: Certificado SSL autofirmado", "nuclei:self-signed-ssl", "CWE-326", "Permitir TLS 1.2")
+        self.assertEqual(cert.cwe, "CWE-295")
+        self.assertIn("CA", cert.remediation)
+        debug = self.scored("Nuclei: Django Debug Configuration Enabled", "nuclei:django-debug-config-enabled",
+                            "CWE-1035", "Validar version afectada")
+        self.assertEqual((debug.cwe, debug.owasp[:3]), ("CWE-489", "A02"))
+        self.assertIn("DEBUG=False", debug.remediation)
+
+    def test_english_engine_remediation_is_replaced(self):
+        cookie = self.scored("ZAP: Cookie No HttpOnly Flag", "zap", "CWE-1004",
+                             "Ensure that the HttpOnly flag is set for all cookies.", category="Cookies")
+        self.assertTrue(cookie.remediation.startswith("Marcar con HttpOnly"))
+
+    def test_nuclei_template_classification_is_used_when_family_is_unknown(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        record = {"template-id": "acme-panel-exposure", "type": "http", "host": "https://app.example.com",
+                  "matched-at": "https://app.example.com/acme", "info": {
+                      "name": "Acme Panel Exposure", "severity": "high", "tags": ["exposure", "kev"],
+                      "description": "Acme admin panel is exposed.", "remediation": "Restrict the panel.",
+                      "reference": ["https://example.org/advisory"],
+                      "classification": {"cwe-id": ["cwe-200"], "cvss-score": 7.5, "cve-id": ["CVE-2099-1234"]}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            export = Path(tmp) / "n.jsonl"
+            export.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            findings, _ = external_tools()._parse_nuclei_with_status(SimpleNamespace(target=target(), recon={}), export, "")
+        finding = findings[0]
+        self.assertEqual((finding.cwe, finding.cvss, finding.remediation), ("CWE-200", "7.5", "Restrict the panel."))
+        self.assertIn("CVE=CVE-2099-1234", finding.evidence)
+        self.assertIn("CISA KEV", finding.evidence)
+
+    def test_exposure_command_reports_signature_and_control(self):
+        from modules.common import build_manual_command
+
+        command = build_manual_command(SimpleNamespace(
+            url="https://app.example.com/.env", target="https://app.example.com", endpoint="/.env", method="GET",
+            param="", payload="", title="Exposed or restricted path: /.env", category="Exposure",
+            source="path_discovery", evidence=""))
+        self.assertIn("'EXPUESTO: '", command)
+        self.assertIn("/scan-titan-404-control", command)
+        self.assertIn("(?==)", command)  # only the variable name is printed, never the secret value
+
+
+class RetentionTests(unittest.TestCase):
+    def test_old_raw_outputs_go_history_and_referenced_evidence_stay(self):
+        import json
+        import os
+        import tempfile
+        import time
+        from pathlib import Path
+
+        from retention import plan_cleanup, run_cleanup, trim_jsonl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp) / "audit_reports"
+            external = reports / "external reports"
+            for folder in (external / "zap_runtime" / "session", external / "zap_runtime" / "plugin",
+                           reports / "evidence_screenshots"):
+                folder.mkdir(parents=True)
+            old = time.time() - 3 * 86400
+            files = {
+                "history": reports / "app.example.com_2026-11-30.json",
+                "state": reports / "scan_titan_state.json",
+                "intel": reports / "recon_intelligence_app.example.com.json",
+                "ffuf": reports / "ffuf_out_app.example.com_20261130_101010.json",
+                "coverage": reports / "coverage_app.example.com_20261130_101010.json",
+                "nmap": external / "nmap_out_app.example.com_base_20261130.xml",
+                "session": external / "zap_runtime" / "session" / "untitled1.data",
+                "addon": external / "zap_runtime" / "plugin" / "ascanrules.zap",
+                "kept_shot": reports / "evidence_screenshots" / "High_app_1.png",
+                "orphan_shot": reports / "evidence_screenshots" / "Low_app_2.png",
+                "today_ffuf": reports / "ffuf_out_app.example.com_20261203_090000.json",
+            }
+            for name, path in files.items():
+                path.write_text("{}" if name != "state" else json.dumps({"findings": {"x": {
+                    "evidence_artifact": str(files["kept_shot"])}}}), encoding="utf-8")
+                if name != "today_ffuf":
+                    os.utime(path, (old, old))
+            planned = {path.name for path in plan_cleanup(reports, external, files["state"])}
+            self.assertEqual(planned, {files[n].name for n in ("ffuf", "coverage", "nmap", "session", "orphan_shot")})
+            summary = run_cleanup(reports, external, files["state"], {})
+            self.assertEqual(summary["files"], 5)
+            for kept in ("history", "state", "intel", "addon", "kept_shot", "today_ffuf"):
+                self.assertTrue(files[kept].exists(), kept)
+
+            log = reports / "external_tools_observability.jsonl"
+            log.write_text('{"timestamp": "2020-01-01 10:00:00"}\n{"timestamp": "2099-01-01 10:00:00"}\n', encoding="utf-8")
+            self.assertEqual(trim_jsonl(log, 30), 1)
+            self.assertIn("2099", log.read_text(encoding="utf-8"))
+
+    def test_external_dir_of_another_project_is_never_cleaned(self):
+        import os
+        import tempfile
+        import time
+        from pathlib import Path
+
+        from retention import run_cleanup
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp) / "audit_A" / "audit_reports"
+            foreign = Path(tmp) / "audit_B" / "audit_reports" / "external reports"
+            reports.mkdir(parents=True)
+            foreign.mkdir(parents=True)
+            other = foreign / "nmap_out_client_b.xml"
+            other.write_text("<nmaprun/>", encoding="utf-8")
+            old = time.time() - 5 * 86400
+            os.utime(other, (old, old))
+            summary = run_cleanup(reports, foreign, reports / "scan_titan_state.json", {})
+            self.assertTrue(other.exists())
+            self.assertEqual(summary["external_skipped"], str(foreign))
+
+
+class ZapBrowserDownloadTests(unittest.IsolatedAsyncioTestCase):
+    """ZAP's DOM XSS browser must not leave target fonts/favicons in Downloads."""
+
+    def test_static_asset_regex_covers_fonts_and_icons_only_for_the_target(self):
+        import re as _re
+        from download_guard import static_asset_regex
+
+        pattern = _re.compile(static_asset_regex("https://app.example.com"))
+        dom_xss = 'https://app.example.com/site_media/css/fonts/Lato-Regular.ttf?name=abc#<img src="random.gif">'
+        for url in (dom_xss, "https://app.example.com/favicon.ico", "https://app.example.com/a/b.WOFF2",
+                    "https://app.example.com/docs/manual.pdf?v=2"):
+            self.assertIsNotNone(pattern.fullmatch(url), url)
+        for url in ("https://app.example.com/", "https://app.example.com/app.js", "https://app.example.com/login",
+                    "https://app.example.com/search?q=x.ttf", "https://other.example.com/favicon.ico"):
+            self.assertIsNone(pattern.fullmatch(url), url)
+
+    async def test_exclusion_is_added_before_scan_and_previous_list_restored(self):
+        tool = external_tools(zap_threads_per_host=4, zap_max_rule_minutes=8, zap_active_timeout=30)
+        calls = []
+
+        async def api(path, params=None, timeout=None):
+            calls.append((path, params))
+            if path == "ascan/view/excludedFromScan":
+                return {"excludedFromScan": ["user-own-regex"]}
+            return {"scan": "3"} if path == "ascan/action/scan" else {"messagesIds": []}
+
+        tool._zap_api = api
+        tool._zap_poll_scan = AsyncMock(return_value=(100, "completed"))
+        ctx = SimpleNamespace(target=target(), recon={})
+        await tool._zap_active_scan(ctx, "https://app.example.com/")
+        paths = [path for path, _ in calls]
+        self.assertLess(paths.index("ascan/action/excludeFromScan"), paths.index("ascan/action/scan"))
+        await tool._zap_restore_scan_exclusions(ctx)
+        paths = [path for path, _ in calls]
+        restored = [params["regex"] for path, params in calls[paths.index("ascan/action/clearExcludedFromScan"):]
+                    if path == "ascan/action/excludeFromScan"]
+        self.assertEqual(restored, ["user-own-regex"])
+
+    @unittest.skipUnless(__import__("sys").platform == "win32", "Zone.Identifier es NTFS")
+    def test_guard_moves_only_new_downloads_marked_from_the_target(self):
+        import tempfile
+        from pathlib import Path
+        from download_guard import DownloadGuard
+
+        def download(folder, name, host_url=None):
+            path = folder / name
+            path.write_bytes(b"x")
+            if host_url:
+                with open(f"{path}:Zone.Identifier", "w", encoding="utf-8") as handle:
+                    handle.write(f"[ZoneTransfer]\nZoneId=3\nHostUrl={host_url}\n")
+            return path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            downloads, quarantine = Path(tmp) / "Downloads", Path(tmp) / "quarantine"
+            downloads.mkdir()
+            old = download(downloads, "Lato-Regular.ttf", "https://app.example.com/fonts/Lato-Regular.ttf")
+            guard = DownloadGuard({"app.example.com"}, folder=downloads)
+            font = download(downloads, "Lato-Regular(1).ttf",
+                            "https://app.example.com/fonts/Lato-Regular.ttf?name=abc#%3Cimg%3E")
+            other = download(downloads, "factura.pdf", "https://bank.example.org/factura.pdf")
+            unmarked = download(downloads, "notas.txt")
+            moved = guard.quarantine(quarantine)
+            self.assertEqual([item["file"] for item in moved], ["Lato-Regular(1).ttf"])
+            self.assertFalse(font.exists())
+            self.assertTrue((quarantine / "Lato-Regular(1).ttf").exists())
+            for kept in (old, other, unmarked):
+                self.assertTrue(kept.exists(), kept.name)
