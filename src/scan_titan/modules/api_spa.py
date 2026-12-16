@@ -14,23 +14,36 @@ from .common import Finding, ScanContext, VulnerabilityModule, clean_text
 class ApiSpaModule(VulnerabilityModule):
     name = "api_spa"
 
-    COMMON_ENDPOINTS = [
-        "/api/Products",
-        "/api/Challenges",
-        "/api/Quantitys",
-        "/rest/products/search?q=scan",
-        "/rest/user/whoami",
-        "/rest/admin/application-version",
-        "/ftp",
+    # F-03: endpoints genéricos aplicables a cualquier aplicación. Las rutas
+    # propias de un laboratorio concreto viven en LAB_PROFILES y solo se siembran
+    # cuando se activa ese perfil, para que el motor base mida capacidad real.
+    GENERIC_ENDPOINTS = [
         "/metrics",
         "/graphql",
         "/swagger.json",
         "/openapi.json",
+        "/actuator",
+        "/actuator/health",
+        "/server-status",
+        "/ftp",
     ]
-    JUICE_LOGIN_PAYLOADS = [
-        {"email": "' or 1=1--", "password": "scan_titan"},
-        {"email": "admin@juice-sh.op'--", "password": "scan_titan"},
-    ]
+    LAB_PROFILES = {
+        "juice-shop": {
+            "endpoints": [
+                "/api/Products",
+                "/api/Challenges",
+                "/api/Quantitys",
+                "/rest/products/search?q=scan",
+                "/rest/user/whoami",
+                "/rest/admin/application-version",
+            ],
+            "login_url": "/rest/user/login",
+            "login_payloads": [
+                {"email": "' or 1=1--", "password": "scan_titan"},
+                {"email": "admin@juice-sh.op'--", "password": "scan_titan"},
+            ],
+        },
+    }
 
     async def run(self, ctx: ScanContext) -> list[Finding]:
         findings: list[Finding] = []
@@ -48,15 +61,35 @@ class ApiSpaModule(VulnerabilityModule):
         self._merge_recon_endpoints(ctx, endpoints)
         self._merge_technologies(ctx, base.text, js_texts)
 
-        is_juice_shop = self._looks_like_juice_shop(base.text, js_texts)
-        findings.extend(await self._probe_api_surfaces(ctx, endpoints, is_juice_shop))
-        if is_juice_shop and ctx.policy.allow_state_changing_api_tests:
-            findings.extend(await self._juice_shop_login_bypass(ctx))
-        elif is_juice_shop:
+        profile = self._active_lab_profile(ctx, base.text, js_texts)
+        lab_active = bool(profile)
+        # Si se detecta un lab conocido pero el perfil está desactivado, se registra
+        # como superficie de reconocimiento, no como hallazgo (F-03).
+        if not lab_active and self._looks_like_juice_shop(base.text, js_texts):
+            ctx.recon["lab_fingerprints"] = sorted(
+                set(ctx.recon.get("lab_fingerprints", []) + ["juice-shop"])
+            )
+        findings.extend(await self._probe_api_surfaces(ctx, endpoints, profile))
+        if profile and ctx.policy.allow_state_changing_api_tests:
+            findings.extend(await self._lab_login_bypass(ctx, profile))
+        elif profile:
             ctx.recon["policy_deferred_tests"] = sorted(
-                set(ctx.recon.get("policy_deferred_tests", []) + ["juice_shop_login_bypass"])
+                set(ctx.recon.get("policy_deferred_tests", []) + [f"{profile}_login_bypass"])
             )
         return findings
+
+    def _active_lab_profile(self, ctx: ScanContext, body: str, js_texts: list[str]) -> str:
+        """Determina el perfil de laboratorio activo (F-03).
+
+        "" / "off" = desactivado (por defecto). "auto" = activarlo solo si el
+        reconocimiento identifica el lab. Un nombre de perfil = forzarlo.
+        """
+        requested = str(getattr(ctx.policy, "lab_profile", "") or "").strip().lower()
+        if requested in ("", "off"):
+            return ""
+        if requested == "auto":
+            return "juice-shop" if self._looks_like_juice_shop(body, js_texts) else ""
+        return requested if requested in self.LAB_PROFILES else ""
 
     def _script_urls(self, base_url: str, soup: Any) -> list[str]:
         urls = []
@@ -80,7 +113,7 @@ class ApiSpaModule(VulnerabilityModule):
         return texts
 
     def _extract_endpoints(self, base_url: str, texts: list[str], host: str) -> list[str]:
-        endpoints = set(self.COMMON_ENDPOINTS)
+        endpoints = set(self.GENERIC_ENDPOINTS)
         patterns = [
             r"""["'`]((?:/|\.\./|\./)(?:api|rest|ftp|metrics|graphql|swagger|openapi|oauth|admin|login|user|basket|profile)[^"'`<>\s]{0,180})["'`]""",
             r"""(?:url|path|endpoint|route)\s*[:=]\s*["'`]([^"'`<>\s]{1,180})["'`]""",
@@ -147,10 +180,14 @@ class ApiSpaModule(VulnerabilityModule):
         self,
         ctx: ScanContext,
         endpoints: list[str],
-        is_juice_shop: bool,
+        profile: str,
     ) -> list[Finding]:
         findings: list[Finding] = []
-        interesting = list(dict.fromkeys(self.COMMON_ENDPOINTS + endpoints[:80]))
+        lab_active = bool(profile)
+        seed = list(self.GENERIC_ENDPOINTS)
+        if lab_active:
+            seed += self.LAB_PROFILES.get(profile, {}).get("endpoints", [])
+        interesting = list(dict.fromkeys(seed + endpoints[:80]))
         for index, endpoint in enumerate(interesting, start=1):
             if index == 1 or index % 20 == 0:
                 ctx.heartbeat(self.name, endpoint, index, len(findings))
@@ -192,7 +229,7 @@ class ApiSpaModule(VulnerabilityModule):
                     Finding(
                         target=ctx.target.display,
                         category="Exposure/API",
-                        severity="Low" if is_juice_shop else "Info",
+                        severity="Low" if lab_active else "Info",
                         title="Application version endpoint exposed",
                         url=url,
                         status=str(result.status),
@@ -201,7 +238,7 @@ class ApiSpaModule(VulnerabilityModule):
                         confidence="high",
                     )
                 )
-            elif endpoint.startswith("/api/Challenges") and is_juice_shop and '"challenges"' in lower:
+            elif endpoint.startswith("/api/Challenges") and lab_active and '"challenges"' in lower:
                 findings.append(
                     Finding(
                         target=ctx.target.display,
@@ -217,12 +254,16 @@ class ApiSpaModule(VulnerabilityModule):
                 )
         return findings
 
-    async def _juice_shop_login_bypass(self, ctx: ScanContext) -> list[Finding]:
+    async def _lab_login_bypass(self, ctx: ScanContext, profile: str) -> list[Finding]:
         findings: list[Finding] = []
-        url = urllib.parse.urljoin(ctx.target.url, "/rest/user/login")
+        spec = self.LAB_PROFILES.get(profile, {})
+        payloads = spec.get("login_payloads", [])
+        if not payloads:
+            return findings
+        url = urllib.parse.urljoin(ctx.target.url, spec.get("login_url", "/rest/user/login"))
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        for index, payload in enumerate(self.JUICE_LOGIN_PAYLOADS, start=1):
-            ctx.heartbeat(self.name, "juice login bypass", index, len(findings))
+        for index, payload in enumerate(payloads, start=1):
+            ctx.heartbeat(self.name, f"{profile} login bypass", index, len(findings))
             result = await ctx.http.request(
                 "POST",
                 url,

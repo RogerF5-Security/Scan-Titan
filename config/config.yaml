@@ -277,6 +277,10 @@ tools:
 active_testing:
   perform_upload_attempts: true
   allow_state_changing_api_tests: true
+  # F-03: perfil de laboratorio. off = motor generico (recomendado para medir
+  # capacidad real y para objetivos de cliente); juice-shop = anade endpoints y
+  # pruebas de OWASP Juice Shop; auto = se activa solo si se detecta ese lab.
+  lab_profile: "off"
   allow_cloud_ssrf: false
   allow_bruteforce: false
   allow_rate_limit_probes: true

@@ -1393,6 +1393,11 @@ class PolicyEngine:
             api_graphql=self._bool(api_cfg, "graphql", True),
             api_sourcemaps=self._bool(api_cfg, "sourcemaps", True),
             api_json_body_tests=self._bool(api_cfg, "json_body_tests", defaults["api_json_body"]),
+            lab_profile=str(
+                getattr(self.args, "lab_profile", None)
+                or active_cfg.get("lab_profile", "")
+                or ""
+            ).strip().lower(),
             enable_browser=self._bool(browser_cfg, "enabled", defaults["browser"]),
             browser_max_pages=int(browser_cfg.get("max_pages", 12) or 12),
             browser_timeout_seconds=int(browser_cfg.get("timeout_seconds", 20) or 20),
@@ -8405,6 +8410,9 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--verify-tls", action="store_true", help="Verificar certificados TLS")
     parser.add_argument("--skip-external", action="store_true", help="Omitir todos los motores externos")
     parser.add_argument("--allow-cloud-ssrf", action="store_true", help="Habilitar pruebas SSRF contra metadata cloud")
+    parser.add_argument("--lab-profile", choices=["off", "juice-shop", "auto"],
+                        help="Perfil de laboratorio (F-03): off=motor generico (por defecto), "
+                             "juice-shop=huellas y pruebas de OWASP Juice Shop, auto=si se detecta")
     parser.add_argument(
         "--profile",
         choices=["safe", "balanced", "precision", "daily", "deep", "zero-touch"],
