@@ -188,3 +188,41 @@ LECTURA: sobre 118 retos, 7 reportables es ~6%, pero la comparación justa es co
 PRÓXIMO PASO RECOMENDADO: repetir la prueba contra un Juice Shop LOCAL (objetivo propio), con el
   escaneo completo incluido Nuclei/ZAP, para medir inyección/XSS con payloads sin tocar un objetivo
   público compartido. Corregir primero F-01 y F-02, luego re-medir.
+
+================================================================================
+ESTADO FINAL: TODAS CORREGIDAS — v22.6.2 (rama fix/juice-shop-deteccion-v22.6.2, 2026-12-16)
+================================================================================
+
+Las 9 fallas quedaron corregidas, con tests y validación. Resumen por falla y commit:
+
+  F-01  CORREGIDA  external_recon.katana_command: -jc + -kf all siempre; modo SPA
+                   (-xhr/-aff/-d 3, -hl opcional por tools.katana.headless) activado
+                   segun tecnologia detectada. commit e5afcb9.
+  F-02  CORREGIDA  modules/sqli._body_error_probes: inyeccion por error en cuerpos
+                   POST/JSON (login/API), gated por json_body_tests. commit e5afcb9.
+  F-03  CORREGIDA  modules/api_spa: GENERIC_ENDPOINTS vs LAB_PROFILES; perfil de
+                   laboratorio off por defecto (lab_profile / --lab-profile). commit (api_spa).
+  F-04  CORREGIDA  Main.RuntimeTelemetry.module_complete: separa reportables de
+                   informativos en el evento MODULE y en el estado. commit (F-04/05/06).
+  F-05  CORREGIDA  soft_not_found.is_catch_all + recorte del diccionario en
+                   recon_surface/path_discovery/unauthenticated_map. commit (F-04/05/06).
+  F-06  CORREGIDA  Reutiliza el oraculo de similitud de cuerpo/plantilla para el
+                   catch-all; umbral de diccionario 200 para no afectar listas pequenas.
+  F-07  CORREGIDA  scope_guard.ScopeGuard: allowlist interna validada al cargar y
+                   antes de cada motor externo (scope.authorized / --scope). commit (F-07).
+  F-08  CORREGIDA  modules/cors: reporta ACAO:* sin credenciales. commit e5afcb9.
+  F-09  CORREGIDA  Checkpoint por objetivo + --resume + reporte parcial ante corte.
+                   commit (F-09).
+
+VALIDACION:
+  - Suite completa: 292 tests OK (se anadieron tests de catch-all, scope guard y checkpoint).
+  - python main.py --health-check: "La plantilla Scan Titan esta lista".
+  - Version subida a 22.6.2 en los 5 marcadores; CHANGELOG actualizado.
+
+PENDIENTE DE MEDICION (no es una falla del codigo):
+  - Re-ejecutar el benchmark contra un Juice Shop LOCAL (objetivo propio) con el
+    perfil de laboratorio en "auto" o "juice-shop" y Nuclei/ZAP, para medir inyeccion
+    y XSS con payloads sin tocar la instancia publica compartida. Ahora F-01/F-02
+    deberian descubrir /rest/* y probar el login POST.
+  - Nota: la mejora real de deteccion depende de que katana -jc recupere los endpoints
+    de la SPA; conviene verificarlo en vivo (rutas/hosts > 1 en el log de katana).
