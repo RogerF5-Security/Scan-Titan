@@ -1599,6 +1599,7 @@ class RuntimeConfig:
         self.scope_guard = ScopeGuard.from_patterns(
             authorized, extra_excludes=list(scope_cfg.get("exclude", []) or [])
         )
+        self.resume = bool(getattr(args, "resume", False))
         self.timeout = float(
             args.timeout
             if args.timeout is not None
@@ -7591,6 +7592,28 @@ class ScanTitan:
                 for t in out_scope:
                     Console.warn(f"Objetivo fuera de alcance, omitido por el guardia interno: {t.display}")
                 targets = in_scope
+            # F-09: checkpoint reanudable. Cada objetivo completado se persiste al
+            # instante; con --resume se omiten los ya hechos y se conservan sus
+            # resultados para el reporte final.
+            self._preloaded_results = []
+            if self.config.resume:
+                done = self._load_checkpoint(targets)
+                if done:
+                    self._preloaded_results = list(done.values())
+                    pending = [t for t in targets if t.display not in done]
+                    Console.ok(
+                        f"Reanudacion: {len(done)} objetivo(s) ya completados, "
+                        f"{len(pending)} pendiente(s)"
+                    )
+                    targets = pending
+            else:
+                self._reset_checkpoint(targets)
+            if not targets and self._preloaded_results:
+                Console.ok("Todos los objetivos ya estaban completados; se genera el reporte desde el checkpoint")
+                self._write_reports(self._preloaded_results)
+                self.telemetry.start([], self.config)
+                self.telemetry.finish("finished")
+                return 0
             if not targets:
                 Console.error(f"No se encontraron objetivos. Agregue targets en {self.config.targets_file}.")
                 self.telemetry.start([], self.config)
@@ -7653,12 +7676,9 @@ class ScanTitan:
             )
             bar_task.cancel()
             LiveBar.stop()
-            valid_results = [item for item in results if item]
+            valid_results = list(self._preloaded_results) + [item for item in results if item]
             if valid_results:
-                self.reporter.write_history(valid_results, now_text())
-                self.write_master_technical_detail(valid_results)
-                formal_report = self.reporter.write_formal_report(valid_results, now_text())
-                Console.ok(f"Reporte formal generado: {formal_report}")
+                self._write_reports(valid_results)
             self.state.save()
             self.telemetry.set_counts_from_records(self.state.active_records())
             self.print_dashboard()
@@ -7673,13 +7693,16 @@ class ScanTitan:
             Console.final_summary()
             return 0
         except KeyboardInterrupt:
+            self._emit_partial_report("interrumpido")
             self.telemetry.finish("interrupted")
             raise
         except asyncio.CancelledError:
+            self._emit_partial_report("cancelado")
             self.telemetry.finish("cancelled")
             raise
         except Exception as exc:
             self.telemetry.state["last_error"] = clean_text(exc, 600)
+            self._emit_partial_report("fallido")
             self.telemetry.finish("failed")
             raise
         finally:
@@ -7696,6 +7719,91 @@ class ScanTitan:
                 await control_task
 
     PULSE_SECONDS = 30.0
+
+    @property
+    def _checkpoint_path(self) -> Path:
+        return getattr(self, "_checkpoint_override", None) or (REPORTS_DIR / "scan_titan_checkpoint.json")
+
+    def _checkpoint_signature(self, targets: list[Target]) -> str:
+        return "|".join(sorted(t.display for t in targets))
+
+    def _write_reports(self, valid_results: list[dict[str, Any]]) -> None:
+        self.reporter.write_history(valid_results, now_text())
+        self.write_master_technical_detail(valid_results)
+        formal_report = self.reporter.write_formal_report(valid_results, now_text())
+        Console.ok(f"Reporte formal generado: {formal_report}")
+
+    def _reset_checkpoint(self, targets: list[Target]) -> None:
+        try:
+            self._checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+            self._checkpoint_path.write_text(
+                json.dumps(
+                    {
+                        "schema": "scan_titan_checkpoint_v1",
+                        "signature": self._checkpoint_signature(targets),
+                        "generated": now_text(),
+                        "results": {},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+        except OSError as exc:  # el checkpoint es best-effort, nunca bloquea el escaneo
+            Console.warn(f"No se pudo inicializar el checkpoint: {clean_text(exc, 160)}")
+
+    def _load_checkpoint(self, targets: list[Target]) -> dict[str, dict[str, Any]]:
+        try:
+            data = json.loads(self._checkpoint_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            Console.warn("No hay checkpoint reutilizable; se escanea desde cero")
+            return {}
+        if data.get("signature") != self._checkpoint_signature(targets):
+            Console.warn("El checkpoint corresponde a otro conjunto de objetivos; se ignora")
+            return {}
+        results = data.get("results", {})
+        return {k: v for k, v in results.items() if isinstance(v, dict)} if isinstance(results, dict) else {}
+
+    def _append_checkpoint(self, target: Target, result: dict[str, Any] | None) -> None:
+        if not result:
+            return
+        try:
+            try:
+                data = json.loads(self._checkpoint_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = {"schema": "scan_titan_checkpoint_v1", "results": {}}
+            results = data.get("results")
+            if not isinstance(results, dict):
+                results = {}
+            results[target.display] = result
+            data["results"] = results
+            data["generated"] = now_text()
+            temporary = self._checkpoint_path.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            temporary.replace(self._checkpoint_path)
+        except (OSError, TypeError, ValueError) as exc:
+            Console.warn(f"No se pudo actualizar el checkpoint de {target.display}: {clean_text(exc, 160)}")
+
+    def _emit_partial_report(self, reason: str) -> None:
+        """F-09: ante corte, escribe un reporte con los objetivos ya completados."""
+        try:
+            data = json.loads(self._checkpoint_path.read_text(encoding="utf-8"))
+            results = [v for v in data.get("results", {}).values() if isinstance(v, dict)]
+        except (OSError, ValueError):
+            results = []
+        if not results:
+            Console.warn(
+                f"Escaneo {reason} sin objetivos completos; hallazgos parciales en "
+                f"{STATE_FILE.name}/runtime. Use --resume para continuar."
+            )
+            return
+        try:
+            self._write_reports(results)
+            Console.ok(
+                f"Escaneo {reason}: reporte PARCIAL con {len(results)} objetivo(s) completado(s). "
+                f"Use --resume para terminar los pendientes."
+            )
+        except Exception as exc:  # nunca enmascarar la excepción original
+            Console.warn(f"No se pudo generar el reporte parcial: {clean_text(exc, 200)}")
 
     def _apply_retention(self) -> None:
         """Before scanning: delete raw tool outputs of previous days; the Daily history stays."""
@@ -7754,7 +7862,11 @@ class ScanTitan:
                 if not self.config.scope_guard.allows(target.host, target.ip):
                     Console.warn(f"Objetivo fuera de alcance, no se ejecuta ningun motor: {target.display}")
                     return None
-                return await self.scan_target(target, http_semaphore)
+                result = await self.scan_target(target, http_semaphore)
+                # F-09: persistir el objetivo completado al instante, para que un
+                # corte posterior no borre su trabajo.
+                self._append_checkpoint(target, result)
+                return result
             except Exception as exc:
                 Console.error(f"Objetivo fallido {target.display}: {exc}")
                 self.telemetry.target_failed(target, exc)
@@ -8446,6 +8558,9 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--verify-tls", action="store_true", help="Verificar certificados TLS")
     parser.add_argument("--skip-external", action="store_true", help="Omitir todos los motores externos")
     parser.add_argument("--allow-cloud-ssrf", action="store_true", help="Habilitar pruebas SSRF contra metadata cloud")
+    parser.add_argument("--resume", action="store_true",
+                        help="Reanudar (F-09): omite objetivos ya completados en el checkpoint y "
+                             "conserva sus resultados para el reporte final")
     parser.add_argument("--scope", action="append", metavar="PATRON",
                         help="Guardia de alcance interno (F-07): host, .dominio, CIDR o rango a-b. "
                              "Repetible. Prefijo ! para excluir. Vacio = sin restriccion")
