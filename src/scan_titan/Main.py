@@ -1724,6 +1724,9 @@ class RuntimeConfig:
         self.subfinder_timeout = int(subfinder_cfg.get("timeout_seconds", 180) or 180)
         self.wafw00f_timeout = int(300 if self.full_power else (wafw00f_cfg.get("timeout_seconds", 180) or 180))
         self.katana_timeout = max(15, min(int(katana_cfg.get("timeout_seconds", 90) or 90), 300))
+        # F-01: navegador headless de Katana para SPAs. Opt-in: requiere un Chrome
+        # instalado; si falta, Katana fallaria, por eso por defecto esta en false.
+        self.katana_headless = bool(katana_cfg.get("headless", False))
         self.httpx_timeout = max(10, min(int(httpx_cfg.get("timeout_seconds", 30) or 30), 120))
         self.zap_host = str(zap_cfg.get("host", "127.0.0.1") or "127.0.0.1")
         self.zap_port = int(zap_cfg.get("port", 8090) or 8090)
@@ -3038,8 +3041,18 @@ class ExternalTools:
         stamp = datetime.now().strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:6]
         export = self._external_report_path(name, f'{name}_out_{slug}_{stamp}.jsonl')
         timeout = self.config.katana_timeout if name == 'katana' else self.config.httpx_timeout
-        cmd = (katana_command(binary, ctx.target.url, str(export), timeout)
-               if name == 'katana' else httpx_command(binary, ctx.target.url, str(export)))
+        if name == 'katana':
+            # F-01: activar modo SPA cuando recon detecta un framework de página
+            # única, para que Katana analice el JS con navegador headless opcional.
+            spa_markers = {'react', 'angular', 'vue.js', 'vue', 'next.js', 'svelte'}
+            techs = {str(t).lower() for t in ctx.recon.get('technologies', [])}
+            spa_mode = bool(spa_markers & techs)
+            cmd = katana_command(
+                binary, ctx.target.url, str(export), timeout,
+                spa_mode=spa_mode, headless=getattr(self.config, 'katana_headless', False),
+            )
+        else:
+            cmd = httpx_command(binary, ctx.target.url, str(export))
         Console.step(f'{name} iniciado -> {ctx.target.url}')
         Console.step(f'{name} comando: {self._format_command(cmd)}')
         if self.config.telemetry:

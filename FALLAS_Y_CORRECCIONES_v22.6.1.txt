@@ -1,0 +1,190 @@
+SCAN TITAN 22.6.1 - FALLAS DETECTADAS Y CORRECCIONES PROPUESTAS
+================================================================
+Repositorio de trabajo : C:\Users\R0G3R\Documents\Tools\Scan-Titan (main = origin/main, commit 9504491)
+Prueba de referencia   : OWASP Juice Shop 20.5.0 - https://juice-shop.herokuapp.com/ (instancia pública compartida)
+Fecha                  : 2026-12-15
+Ejecución              : python main.py (perfil por defecto, zero-touch), solo ese objetivo en targets\targets.txt
+Referencia de verdad   : /api/Challenges (118 retos) + conocimiento público de Juice Shop
+Estado del documento   : CERRADO (2026-12-16). El escaneo NO terminó: se cortó a las 19:20 del
+                         2026-12-15, al 93% global, durante Nuclei (44% de los CVEs), porque terminó
+                         la sesión de Claude Code que lo lanzaba. No se generó reporte final por
+                         objetivo (reports\<objetivo>_<fecha>.json). El balance de abajo usa los
+                         módulos propios ya completados + audit_reports\scan_titan_runtime.json;
+                         Nuclei y ZAP quedaron sin computar.
+
+Leyenda de estado:
+  [CONFIRMADA]  verificada en código y/o en la salida del escaneo
+  [PROBABLE]    indicio fuerte, falta comprobación directa
+  [PENDIENTE]   se decide al terminar el escaneo
+
+----------------------------------------------------------------
+F-01  Crawler externo (katana) ciego ante SPAs                 [CONFIRMADA]
+----------------------------------------------------------------
+Síntoma  : katana devuelve 1 ruta y httpx 0 en Juice Shop (Angular). Se repitió en las dos ejecuciones.
+Causa    : src\scan_titan\external_recon.py, katana_command():
+           -d 2 -c 1 -p 1 -rl 2 sin -jc (análisis de JavaScript), sin -hl (headless),
+           sin -xhr ni -kf. Una SPA no expone enlaces en el HTML inicial.
+Impacto  : los módulos genéricos (sqli, xss, injection, lfi...) no reciben endpoints ni parámetros reales.
+Corrección:
+  1. Añadir siempre "-jc" y "-kf", "all" (endpoints en JS y archivos conocidos: robots, sitemap).
+  2. Si recon detecta SPA (Angular/React/Vue, <app-root>, bundles main*.js) o el HTML trae
+     <30 enlaces, añadir "-hl", "-xhr", "-aff" (headless + captura de peticiones XHR y formularios).
+  3. Subir -d a 3 en modo SPA; mantener -rl bajo pero permitir -c 2.
+  4. Prueba: test unitario de katana_command() con y sin modo SPA; prueba real contra Juice Shop
+     esperando >50 rutas (/rest/*, /api/*).
+
+----------------------------------------------------------------
+F-02  Módulo sqli solo prueba parámetros GET                    [CONFIRMADA]
+----------------------------------------------------------------
+Síntoma  : la SQLi más conocida de Juice Shop (POST /rest/user/login, cuerpo JSON {"email": ...})
+           no la puede encontrar el motor genérico.
+Causa    : src\scan_titan\modules\sqli.py: error_probe y _boolean_differential construyen peticiones
+           method="GET"; _candidate_urls solo toma URLs con query string.
+Impacto  : falsos negativos sistemáticos en APIs REST/JSON, formularios POST y logins.
+Corrección:
+  1. Añadir candidatos de cuerpo: formularios (x-www-form-urlencoded) y JSON descubiertos por
+     katana -aff/-xhr, browser_audit y api_dast (OpenAPI/Swagger).
+  2. Inyectar por campo en JSON conservando el tipo (string) y Content-Type original.
+  3. Reutilizar las firmas de error ya existentes (SQLITE_ERROR, etc.) y el diferencial booleano.
+  4. Hoy solo existe el caso especial _juice_shop_login_bypass en api_spa.py (ver F-03).
+
+----------------------------------------------------------------
+F-03  api_spa contiene lógica específica de Juice Shop           [CONFIRMADA]
+----------------------------------------------------------------
+Síntoma  : los 3 primeros hallazgos (/metrics, /ftp, application-version) salen de api_spa en 4 s.
+Causa    : src\scan_titan\modules\api_spa.py:
+           COMMON_ENDPOINTS incluye rutas propias de Juice Shop (/api/Challenges, /api/Quantitys,
+           /rest/user/whoami, /rest/admin/application-version, /ftp) y JUICE_LOGIN_PAYLOADS +
+           _looks_like_juice_shop() activan pruebas exclusivas para ese lab.
+Impacto  : los hallazgos son reales, pero inflan cualquier benchmark contra Juice Shop y no
+           se trasladan a aplicaciones de clientes. Mide memoria del lab, no capacidad del motor.
+Corrección:
+  1. Mover lo específico de Juice Shop a un "perfil de laboratorio" separado y desactivado por
+     defecto (p. ej. modules\lab_fingerprints.py, flag --lab-profile juice-shop).
+  2. Mantener en api_spa solo comprobaciones genéricas: /metrics, /actuator/*, listados de
+     directorio, endpoints de versión descubiertos por JS, OpenAPI.
+  3. Benchmark doble: con y sin perfil de laboratorio, para medir el motor genérico.
+
+----------------------------------------------------------------
+F-04  Dos sistemas de conteo de hallazgos incoherentes          [CONFIRMADA]
+----------------------------------------------------------------
+Síntoma  : los contadores por módulo suman ~33 (auth_session:12, authorization:6, headers:4,
+           api_spa:4, crypto_tls:3, infra_network:2, unauthenticated_map:1, browser_audit:1)
+           pero el contador global (barra de estado) y recent_findings nunca pasan de 7
+           (C0 A0 M5 B2) y la consola solo emite VULN #1..#7.
+Causa    : CONFIRMADA leyendo src\scan_titan\modules\auth_session.py y authorization.py: la mayoría
+           de esos hallazgos de módulo son severity="Info" (p. ej. auth_session.py líneas 94,121,
+           161,185). El contador por módulo cuenta los Info; el contador global y recent_findings
+           solo cuentan Low o superior. No hay bug de doble conteo: son dos métricas distintas sin
+           etiquetar, lo que engaña al operador y a cualquier benchmark.
+Impacto  : es imposible saber desde la consola cuántos hallazgos reportables hay. Además, los ~26
+           hallazgos Info NO se persisten (recent_findings guarda solo 7 y el reporte final no se
+           escribió), así que se pierden al cerrar.
+Corrección:
+  1. Unificar nomenclatura: el contador por módulo debe decir "N hallazgos (M reportables / K info)".
+  2. Persistir también los Info en el reporte final, en una sección separada (observaciones).
+  3. Que recent_findings no sea un buffer de 7: o guarda todos, o se llama "últimos 7".
+
+----------------------------------------------------------------
+F-05  recon_surface gasta ~11 min en rutas sin sentido en SPA    [CONFIRMADA]
+----------------------------------------------------------------
+Síntoma  : 647 s y 0 hallazgos probando combinaciones tipo /%00.mdb.png, /%0a.sql.exe.
+Causa    : combinación de prefijos de null byte/salto de línea × extensiones contra un servidor
+           que responde 200 con el mismo index.html a cualquier ruta (catch-all de SPA).
+Ampliación (00:27): el MISMO patrón de diccionario (/%00.<ext>.<ext>, /%0a.<ext>.<ext>) lo recorren
+           tres módulos seguidos: recon_surface (647 s, 0 hallazgos), unauthenticated_map (722 s,
+           1 hallazgo) y path_discovery (en curso). ~25+ min de ~27 transcurridos se van en esto.
+Corrección adicional: generar la lista de rutas una sola vez por objetivo, compartirla entre
+           módulos vía ctx.recon y que cada módulo solo pruebe lo que no se probó antes.
+Corrección:
+  1. Si soft_not_found detecta catch-all (misma longitud/hash para rutas aleatorias), cortar la
+     fuerza bruta de rutas tras N muestras y priorizar endpoints de JS/API.
+  2. Reservar las variantes %00/%0a para rutas reales ya descubiertas (p. ej. /ftp/archivo%2500.md),
+     no para el diccionario completo.
+
+----------------------------------------------------------------
+F-06  Soft-404 inestable entre instancias de la misma SPA       [PROBABLE]
+----------------------------------------------------------------
+Síntoma  : ejecución abortada contra demo.owasp-juice.shop: unauthenticated_map reportó 2132 "hits"
+           sobre rutas inventadas (/%0a.sql.exe...). En juice-shop.herokuapp.com: 6 hits.
+Causa    : por confirmar; el filtro soft-404 parece depender de la respuesta base de la instancia.
+Corrección: comparar por hash del cuerpo normalizado y longitud ±2 % contra 3+ rutas aleatorias;
+           si coinciden, descartar el hit. Añadir test con servidor catch-all simulado.
+
+----------------------------------------------------------------
+F-07  Guardia de alcance no cubre subprocesos internos          [CONFIRMADA, fuera del código de Scan Titan]
+----------------------------------------------------------------
+Nota     : nmap/nuclei/ffuf/ZAP los lanza Scan Titan como subprocesos; el hook RF5 de Claude Code
+           no los ve. El alcance depende solo de targets\targets.txt.
+Corrección: validar dentro de Scan Titan cada objetivo derivado (subdominios de subfinder, hosts
+           de katana) contra un scope.txt opcional antes de lanzar motores externos.
+
+----------------------------------------------------------------
+F-08  CORS permisivo (ACAO: *) no reportado                    [CONFIRMADA]
+----------------------------------------------------------------
+Síntoma  : el módulo cors terminó en 0 hallazgos, pero /rest/products/search devuelve
+           "Access-Control-Allow-Origin: *" (verificado a mano con curl -H "Origin: https://evil.example",
+           2026-12-15 y reconfirmado 2026-12-16).
+Causa    : por confirmar en src\scan_titan\modules\cors.py: el módulo prueba reflejo del Origin
+           (Origin=https://st-cors-...example) y detecta ACAO que refleja el origen, pero NO marca
+           el comodín "*" como hallazgo propio. El "*" sin credenciales es de bajo impacto, pero debe
+           reportarse como informativo/bajo.
+Corrección:
+  1. En cors.py, añadir regla: si ACAO == "*", emitir hallazgo Low/Info ("CORS comodín").
+  2. Si ACAO=="*" junto a Access-Control-Allow-Credentials:true, elevar a Alto (configuración inválida).
+  3. Prueba: unit test con respuestas ACAO "*", reflejo de origen y null.
+
+----------------------------------------------------------------
+F-09  Escaneo interrumpido no es reanudable ni deja reporte     [CONFIRMADA]
+----------------------------------------------------------------
+Síntoma  : al cortarse en Nuclei (93%), no quedó reporte por objetivo; los 7 hallazgos solo
+           sobreviven en recent_findings (buffer de 7) de scan_titan_runtime.json. Los Info se perdieron.
+Causa    : el reporte final (reports\<objetivo>_<fecha>.json) solo se escribe al completar todos los
+           módulos del objetivo; no hay escritura incremental ni checkpoint reanudable.
+Impacto  : un escaneo largo que se corta (sesión, reinicio, timeout) pierde casi todo el trabajo.
+Corrección:
+  1. Volcado incremental: persistir cada hallazgo (incl. Info) a disco en cuanto se emite.
+  2. Checkpoint por módulo para poder reanudar con --resume <audit-id>.
+  3. Flush del reporte parcial al recibir SIGINT/SIGTERM.
+
+================================================================
+BALANCE FINAL DE EFECTIVIDAD (Juice Shop 20.5.0, escaneo PARCIAL)
+================================================================
+Alcance de la medición: solo módulos propios + motores previos a Nuclei. Nuclei (CVEs/plantillas)
+y ZAP NO se computaron (escaneo cortado). Sin autenticación. Instancia pública compartida.
+
+Hallazgos REPORTADOS (reportables, Low+): 7 -> 5 Medium, 2 Low. Todos VERDADEROS POSITIVOS:
+  1. /metrics (Prometheus) expuesto ....................... real (reto: Exposed Metrics)
+  2. Listado de directorio /ftp .......................... real (reto: Confidential Document)
+  3. /rest/admin/application-version ..................... real, informativo (no es reto)
+  4. CSP ausente ......................................... real
+  5. HSTS ausente ........................................ real
+  6. Referrer-Policy ausente ............................. real
+  7. Redirección HTTP->HTTPS no forzada .................. real
+FALSOS POSITIVOS: 0 (de los 7 reportables).
+HALLAZGOS INFO no persistidos: ~26 (contadores de auth_session/authorization/etc.); no verificados
+  uno a uno porque no se guardaron. Ver F-04.
+
+NO REPORTADO pero CONFIRMADO a mano:
+  - CORS comodín ACAO:* en /rest/products/search (F-08). Falso negativo real.
+
+NO REPORTADO y esperado (falsos negativos de cobertura, causa conocida):
+  - XSS DOM y reflejado: xss/stored_xss terminaron en 0.0s sin parámetros; browser_audit no cubrió
+    las rutas SPA (/#/search, /#/track-result). Causa: F-01 (crawler ciego a SPA).
+  - SQLi/NoSQL en endpoints POST JSON (login, reviews): no cubiertos. Causa: F-02 (solo GET).
+  - La SQLi clásica de búsqueda (/rest/products/search?q=') NO aplica: en 20.5.0 devuelve
+    200 {"data":[]}, está parcheada. El 0 ahí es CORRECTO, no es fallo del escáner.
+
+MATIZ IMPORTANTE (F-03): 3 de los 7 hallazgos (/metrics, /ftp, application-version) los produjo
+  api_spa usando rutas escritas a mano para Juice Shop. Contra una app de cliente sin esas rutas
+  fijas, el motor genérico probablemente no los habría encontrado igual. La efectividad "real"
+  del motor genérico sobre objetivos arbitrarios es menor que la que sugiere este número.
+
+LECTURA: sobre 118 retos, 7 reportables es ~6%, pero la comparación justa es contra el subconjunto
+  detectable sin autenticar por un DAST (~15-20 ítems): ahí cubre exposición de ficheros/endpoints
+  y cabeceras, pero FALLA en inyección y XSS por los problemas de descubrimiento de superficie (F-01,
+  F-02). Prioridad de corrección para subir efectividad: F-01 y F-02.
+
+PRÓXIMO PASO RECOMENDADO: repetir la prueba contra un Juice Shop LOCAL (objetivo propio), con el
+  escaneo completo incluido Nuclei/ZAP, para medir inyección/XSS con payloads sin tocar un objetivo
+  público compartido. Corregir primero F-01 y F-02, luego re-medir.

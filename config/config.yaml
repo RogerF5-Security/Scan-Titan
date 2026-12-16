@@ -200,6 +200,10 @@ tools:
     enabled: true
     binary: katana
     timeout_seconds: 90
+    # F-01: en SPAs (Angular/React/Vue) Katana ya analiza el JavaScript (-jc) y
+    # los archivos conocidos sin navegador. headless: true activa ademas el
+    # navegador headless (-hl) para rutas renderizadas; requiere Chrome instalado.
+    headless: false
   httpx:
     enabled: true
     binary: httpx
