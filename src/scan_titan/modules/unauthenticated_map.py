@@ -17,6 +17,7 @@ from .common import (
     soft_auth_redirect_reason,
     run_bounded,
 )
+from .soft_not_found import SoftNotFoundOracle
 
 
 class UnauthenticatedMapModule(VulnerabilityModule):
@@ -111,6 +112,16 @@ class UnauthenticatedMapModule(VulnerabilityModule):
         findings: list[Finding] = []
         soft_404 = await self._soft_404_baseline(ctx)
         candidates = self._candidate_paths(ctx)
+        # F-05: recortar el diccionario en orígenes catch-all (SPA/router comodín).
+        if len(candidates) >= 200 and await SoftNotFoundOracle.for_context(ctx).is_catch_all(ctx.target.url):
+            cap = min(len(candidates), max(40, int(ctx.limits.max_tests_per_module * 0.15)))
+            ctx.recon["catch_all_origin"] = sorted(
+                set(ctx.recon.get("catch_all_origin", []) + [self.name])
+            )
+            ctx.recon.setdefault("efficiency_notes", []).append(
+                f"{self.name}: origen catch-all, diccionario recortado de {len(candidates)} a {cap} rutas"
+            )
+            candidates = candidates[:cap]
         tested = 0
         records: list[dict[str, Any]] = []
         records_by_path: dict[str, dict[str, Any]] = {}

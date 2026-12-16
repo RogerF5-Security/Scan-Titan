@@ -539,6 +539,15 @@ class RuntimeTelemetry:
         elif error:
             self.state["last_warning"] = clean_text(error, 600)
         self.state["module_percent"] = 100.0 if status == "finished" else self.state.get("module_percent", 0.0)
+        # F-04: distinguir hallazgos reportables (severidad > Info) de los
+        # informativos. El contador global por defecto solo suma Low o superior,
+        # así que el conteo por módulo debe explicar la diferencia en vez de
+        # mostrar un total que no cuadra con el resumen final.
+        info_count = sum(
+            1 for f in findings
+            if normalize_severity(getattr(f, "severity", "Info")) == "Info"
+        )
+        reportable_count = len(findings) - info_count
         self._upsert_module(
             module,
             {
@@ -547,6 +556,8 @@ class RuntimeTelemetry:
                 "finished_at": now_text(),
                 "duration_seconds": round(time.monotonic() - self._module_started_by_target.pop((target, module), time.monotonic()), 1),
                 "findings": len(findings),
+                "findings_reportable": reportable_count,
+                "findings_info": info_count,
                 "error": clean_text(error, 500) if error else "",
             },
         )
@@ -557,7 +568,10 @@ class RuntimeTelemetry:
             "skipped": "omitido",
             "running": "en ejecucion",
         }
-        self.event("MODULE", f"{module} {estados.get(status, status)} con {len(findings)} hallazgo(s)")
+        detalle = f"{reportable_count} hallazgo(s)"
+        if info_count:
+            detalle += f" (+{info_count} informativo(s))"
+        self.event("MODULE", f"{module} {estados.get(status, status)} con {detalle}")
         self._active_module_name = ""
         if self._active_module_by_target.get(target) == module:
             self._active_module_by_target.pop(target, None)

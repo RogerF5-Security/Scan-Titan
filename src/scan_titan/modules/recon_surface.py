@@ -9,6 +9,7 @@ from typing import Any
 
 from bs4 import BeautifulSoup
 from .javascript_recon import javascript_recon
+from .soft_not_found import SoftNotFoundOracle
 
 from .common import (
     Finding,
@@ -100,6 +101,18 @@ class ReconSurfaceModule(VulnerabilityModule):
         tested = 0
         lock = asyncio.Lock()
         soft_404 = await self._soft_404_baseline(ctx)
+
+        # F-05: recortar el diccionario en orígenes catch-all (SPA/router comodín),
+        # donde recorrerlo entero solo produce soft-404 y gasta minutos.
+        if len(raw_paths) >= 200 and await SoftNotFoundOracle.for_context(ctx).is_catch_all(ctx.target.url):
+            cap = min(len(paths), max(40, int(path_budget * 0.15)))
+            ctx.recon["catch_all_origin"] = sorted(
+                set(ctx.recon.get("catch_all_origin", []) + [self.name])
+            )
+            ctx.recon.setdefault("efficiency_notes", []).append(
+                f"{self.name}: origen catch-all, diccionario recortado de {len(paths)} a {cap} rutas"
+            )
+            paths = paths[:cap]
 
         async def probe(path: str) -> None:
             nonlocal tested
