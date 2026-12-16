@@ -77,6 +77,7 @@ from modules.common import (
 )
 from evidence_manager import EvidenceManager
 from version_intelligence import VersionAuditor, VersionCatalog
+from scope_guard import ScopeGuard
 from download_guard import DownloadGuard, static_asset_regex
 from external_recon import (
     ExternalCommandQueue,
@@ -1591,6 +1592,13 @@ class RuntimeConfig:
         self.target = args.target
         self.targets_file = self._path_config(scan_cfg.get("targets_file"), TARGETS_FILE)
         self.targets_dir = self._path_config(scan_cfg.get("targets_dir"), TARGETS_DIR)
+        # F-07: guardia de alcance interno para los subprocesos externos.
+        scope_cfg = config_data.get("scope", {}) if isinstance(config_data.get("scope"), dict) else {}
+        cli_scope = getattr(args, "scope", None) or []
+        authorized = list(cli_scope) or list(scope_cfg.get("authorized", []) or [])
+        self.scope_guard = ScopeGuard.from_patterns(
+            authorized, extra_excludes=list(scope_cfg.get("exclude", []) or [])
+        )
         self.timeout = float(
             args.timeout
             if args.timeout is not None
@@ -7574,6 +7582,15 @@ class ScanTitan:
         try:
             self.telemetry.phase("target_loading", "carga de targets sin limpieza implicita")
             targets = TargetLoader(self.config).load()
+            # F-07: descartar objetivos fuera del alcance autorizado antes de
+            # lanzar cualquier subproceso contra ellos.
+            if self.config.scope_guard.active:
+                in_scope, out_scope = [], []
+                for t in targets:
+                    (in_scope if self.config.scope_guard.allows(t.host, t.ip) else out_scope).append(t)
+                for t in out_scope:
+                    Console.warn(f"Objetivo fuera de alcance, omitido por el guardia interno: {t.display}")
+                targets = in_scope
             if not targets:
                 Console.error(f"No se encontraron objetivos. Agregue targets en {self.config.targets_file}.")
                 self.telemetry.start([], self.config)
@@ -7731,6 +7748,11 @@ class ScanTitan:
                 await self.config.runtime_control.wait_if_paused()
                 if self.config.runtime_control.finish_requested:
                     Console.warn(f"Objetivo omitido por solicitud de finalizacion controlada: {target.display}")
+                    return None
+                # F-07: defensa en profundidad. Ningun subproceso se lanza contra
+                # un host fuera del alcance autorizado, aunque se haya colado.
+                if not self.config.scope_guard.allows(target.host, target.ip):
+                    Console.warn(f"Objetivo fuera de alcance, no se ejecuta ningun motor: {target.display}")
                     return None
                 return await self.scan_target(target, http_semaphore)
             except Exception as exc:
@@ -8424,6 +8446,9 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--verify-tls", action="store_true", help="Verificar certificados TLS")
     parser.add_argument("--skip-external", action="store_true", help="Omitir todos los motores externos")
     parser.add_argument("--allow-cloud-ssrf", action="store_true", help="Habilitar pruebas SSRF contra metadata cloud")
+    parser.add_argument("--scope", action="append", metavar="PATRON",
+                        help="Guardia de alcance interno (F-07): host, .dominio, CIDR o rango a-b. "
+                             "Repetible. Prefijo ! para excluir. Vacio = sin restriccion")
     parser.add_argument("--lab-profile", choices=["off", "juice-shop", "auto"],
                         help="Perfil de laboratorio (F-03): off=motor generico (por defecto), "
                              "juice-shop=huellas y pruebas de OWASP Juice Shop, auto=si se detecta")

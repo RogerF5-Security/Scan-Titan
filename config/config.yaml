@@ -287,6 +287,19 @@ active_testing:
   rate_limit_probe_requests: 10
   safe_upload_filename: frankenstein_probe.txt
 
+# F-07: guardia de alcance interno. Valida cada objetivo y host derivado antes
+# de lanzar cualquier motor externo (nmap, nuclei, ffuf, ZAP, katana, httpx),
+# que el guardia de engagement de Claude no puede inspeccionar por ser
+# subprocesos. Lista vacia = sin restriccion. Sintaxis de scope.txt:
+#   - host.example.com   (dominio: incluye subdominios)
+#   - .example.com       (igual, forma explicita)
+#   - 192.0.2.0/24       (CIDR)
+#   - 192.0.2.10-40      (rango de IPs)
+#   - !interno.example.com  (exclusion; siempre gana)
+scope:
+  authorized: []
+  exclude: []
+
 module_policy:
   enabled_modules: []
   disabled_modules: []
