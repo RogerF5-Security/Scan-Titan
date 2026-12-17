@@ -49,6 +49,11 @@ class ApiSpaModule(VulnerabilityModule):
         findings: list[Finding] = []
         base = await ctx.http.request("GET", ctx.target.url, allow_redirects=True)
         if not base:
+            # Un fallo puntual (objetivo lento/arranque en frio) no debe vaciar el
+            # modulo: se reintenta una vez antes de rendirse.
+            await asyncio.sleep(1.5)
+            base = await ctx.http.request("GET", ctx.target.url, allow_redirects=True)
+        if not base:
             return findings
 
         texts = [base.text]

@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import dataclasses
 from types import SimpleNamespace
 import html
 import ipaddress
@@ -279,6 +280,67 @@ KNOWLEDGE_FILE = _path_from_env(
 SCAN_VERSION = "TITAN v22.6.2 COMMUNITY ZERO-TOUCH"
 HEADER_SEPARATOR = "=" * 72
 REPORT_SEPARATOR = "─" * 72
+
+
+def load_scope_file_patterns() -> tuple[list[str], str]:
+    """P3: lee el scope.txt del engagement para el guardia de alcance interno.
+
+    scope.txt define QUE hosts se permite atacar (la allowlist de objetivos), y es
+    distinto de targets.txt (QUE escanear). Se busca, en orden, en el directorio
+    base de Scan Titan, su carpeta padre (p. ej. la carpeta de la auditoria) y el
+    directorio de trabajo. Devuelve (patrones, origen) y nunca lanza: si no hay
+    scope.txt la allowlist queda vacia (sin restriccion, comportamiento historico).
+    """
+    # Solo BASE_DIR y CWD: NO se buscan carpetas padre, para que un scope.txt de
+    # otro engagement (p. ej. en la carpeta superior) no restrinja por sorpresa.
+    candidates = [
+        BASE_DIR / "scope.txt",
+        Path.cwd() / "scope.txt",
+    ]
+    seen: set[str] = set()
+    for path in candidates:
+        key = str(path).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if not path.is_file():
+                continue
+            patterns: list[str] = []
+            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                text = line.strip()
+                if not text or text.startswith("#"):
+                    continue
+                # scope.txt puede traer URLs o host:puerto; el guardia razona por
+                # host, asi que se normaliza a host (sin esquema, ruta ni puerto).
+                # Un CIDR/rango se conserva entero (su "/" o "-" no es ruta ni puerto).
+                negate = text.startswith("!")
+                if negate:
+                    text = text[1:].strip()
+                if "://" in text:
+                    text = text.split("://", 1)[1]
+                if not _looks_like_cidr_or_range(text):
+                    text = text.split("/", 1)[0].strip()   # quita ruta
+                    text = text.split(":", 1)[0].strip()   # quita puerto
+                if text:
+                    patterns.append(("!" + text) if negate else text)
+            if patterns:
+                return patterns, f"scope.txt ({path})"
+        except OSError:
+            continue
+    return [], "sin restriccion (allowlist vacia)"
+
+
+def _looks_like_cidr_or_range(text: str) -> bool:
+    """True solo para CIDR (a.b.c.d/n) o rango IPv4 (a.b.c.d-e).
+
+    Debe distinguirlos de una URL con ruta (host/ruta) o con puerto (host:8443):
+    un CIDR lleva dígitos a la izquierda del '/' y solo dígitos a la derecha.
+    """
+    if "/" in text:
+        left, _, right = text.partition("/")
+        return bool(left[:1].isdigit() and right.isdigit())
+    return "-" in text and text[:1].isdigit()
 
 
 class RuntimeTelemetry:
@@ -1542,6 +1604,9 @@ class PolicyEngine:
 
 class RuntimeConfig:
     DEFAULT_MIN_WORDLIST_ENTRIES = 10_000
+    # P2/seguridad: tope absoluto de entradas de ffuf (incluido --full). A 100 req/s
+    # son ~10 min, caben en el timeout y no inundan el objetivo como la lista de 1.6M.
+    FFUF_FULL_MAX_WORDS = 60_000
     DEFAULT_MIN_WORDLIST_TESTS = 10_000
     PAYLOAD_JITTER_MODULES = {
         "api_dast",
@@ -1578,6 +1643,16 @@ class RuntimeConfig:
         "unauthenticated_map",
         "xss",
     }
+    # P2: techos absolutos de pruebas por módulo que se aplican INCLUSO en --full.
+    # Los módulos de inyección activa son secuenciales con jitter (0.35-1.0 s/petición):
+    # sin techo, --full vacía los presupuestos y les asigna max_tests_per_module (50000),
+    # que a ~0.67 s/petición son horas (el timeout los corta a ~15 min dando 0). Un techo
+    # curado cubre los parámetros reales sin inflar el tiempo. Solo acota módulos basados
+    # en parámetros con pocas rutas útiles; no toca sqli/xss (motores primarios).
+    FULL_MODULE_BUDGET_CEILINGS = {
+        "injection": 600,
+        "waf_resilience": 500,
+    }
 
     def __init__(self, args: argparse.Namespace) -> None:
         config_data = self._load_yaml(CONFIG_FILE)
@@ -1592,10 +1667,20 @@ class RuntimeConfig:
         self.target = args.target
         self.targets_file = self._path_config(scan_cfg.get("targets_file"), TARGETS_FILE)
         self.targets_dir = self._path_config(scan_cfg.get("targets_dir"), TARGETS_DIR)
-        # F-07: guardia de alcance interno para los subprocesos externos.
+        # F-07/P3: guardia de alcance interno para los subprocesos externos.
+        # Precedencia de la allowlist de OBJETIVOS (no confundir con targets.txt,
+        # que es la lista de QUE escanear; scope.txt/authorized es QUE se PERMITE
+        # atacar): --scope CLI > config.scope.authorized > scope.txt del engagement.
         scope_cfg = config_data.get("scope", {}) if isinstance(config_data.get("scope"), dict) else {}
         cli_scope = getattr(args, "scope", None) or []
-        authorized = list(cli_scope) or list(scope_cfg.get("authorized", []) or [])
+        file_scope, self.scope_source = load_scope_file_patterns()
+        authorized = list(cli_scope) or list(scope_cfg.get("authorized", []) or []) or file_scope
+        if cli_scope:
+            self.scope_source = "--scope (CLI)"
+        elif scope_cfg.get("authorized"):
+            self.scope_source = "config.yaml scope.authorized"
+        elif not authorized:
+            self.scope_source = "sin restriccion (allowlist vacia)"
         self.scope_guard = ScopeGuard.from_patterns(
             authorized, extra_excludes=list(scope_cfg.get("exclude", []) or [])
         )
@@ -1742,12 +1827,19 @@ class RuntimeConfig:
         self.ffuf_timeout = int(1800 if self.full_power else (ffuf_cfg.get("timeout_seconds", 600) or 600))
         self.ffuf_threads = int(50 if self.full_power else (ffuf_cfg.get("threads", 20) or 20))
         self.ffuf_rate = int(100 if self.full_power else (ffuf_cfg.get("rate", 35) or 35))
-        requested_ffuf_max_words = int(0 if self.full_power else (ffuf_cfg.get("max_words", self.DEFAULT_MIN_WORDLIST_ENTRIES) or 0))
-        self.ffuf_max_words = (
-            0
-            if requested_ffuf_max_words == 0
-            else max(self.DEFAULT_MIN_WORDLIST_ENTRIES, requested_ffuf_max_words)
-        )
+        # P2/seguridad: ffuf NUNCA debe quedar sin tope. Una wordlist ilimitada
+        # (1.6M en --full) no cabe en el timeout y, a 100 req/s, llega a tumbar el
+        # objetivo (OOM). 0/ilimitado se mapea a un tope absoluto que sí termina.
+        requested_ffuf_max_words = int(ffuf_cfg.get("max_words", self.DEFAULT_MIN_WORDLIST_ENTRIES) or 0)
+        if self.full_power:
+            self.ffuf_max_words = self.FFUF_FULL_MAX_WORDS
+        elif requested_ffuf_max_words <= 0:
+            self.ffuf_max_words = self.FFUF_FULL_MAX_WORDS
+        else:
+            self.ffuf_max_words = min(
+                self.FFUF_FULL_MAX_WORDS,
+                max(self.DEFAULT_MIN_WORDLIST_ENTRIES, requested_ffuf_max_words),
+            )
         self.whatweb_timeout = int(whatweb_cfg.get("timeout_seconds", 90) or 90)
         self.subfinder_timeout = int(subfinder_cfg.get("timeout_seconds", 180) or 180)
         self.wafw00f_timeout = int(300 if self.full_power else (wafw00f_cfg.get("timeout_seconds", 180) or 180))
@@ -1916,6 +2008,11 @@ class RuntimeConfig:
         budget = max(1, int(self.module_test_budgets.get(normalized, self.max_tests_per_module)))
         if self.policy.profile == "deep" and normalized in self.WORDLIST_HEAVY_MODULES:
             budget = max(self.DEFAULT_MIN_WORDLIST_TESTS, budget)
+        # P2: techo absoluto (incluido --full) para los módulos de inyección activa
+        # que, al ser secuenciales con jitter, se dispararían a horas con 50000.
+        ceiling = self.FULL_MODULE_BUDGET_CEILINGS.get(normalized)
+        if ceiling is not None:
+            budget = min(budget, ceiling)
         return budget
 
     def module_timeout_for(self, module_name: str) -> int:
@@ -2823,50 +2920,198 @@ class ExternalTools:
         self.external_reports_dir.mkdir(parents=True, exist_ok=True)
         return self.external_reports_dir / safe_name
 
-    def write_tool_inventory(self) -> None:
-        inventory = []
-        special_paths = {
-            "nuclei_templates": Path.home() / "nuclei-templates",
-            "zap_windows": Path(r"C:\Program Files\ZAP\Zed Attack Proxy\zap.bat"),
+    # P1: catalogo canonico de herramientas integradas. Cada entrada declara el
+    # binario por defecto, el flag de politica que la habilita y como se detecta,
+    # para que NINGUNA herramienta quede fuera del inventario ni se omita en
+    # silencio. 'kind' = subprocess (binario externo) o python (dependencia).
+    INTEGRATED_TOOLS: tuple[dict[str, Any], ...] = (
+        {"tool": "nmap", "binary": "nmap", "enable_attr": "enable_nmap", "kind": "subprocess",
+         "role": "Escaneo de puertos/servicios y scripts NSE."},
+        {"tool": "nuclei", "binary": "nuclei", "enable_attr": "enable_nuclei", "kind": "subprocess",
+         "role": "Plantillas de CVE/exposiciones."},
+        {"tool": "ffuf", "binary": "ffuf", "enable_attr": "enable_ffuf", "kind": "subprocess",
+         "role": "Fuzzing de rutas/contenido."},
+        {"tool": "whatweb", "binary": "whatweb", "enable_attr": "enable_whatweb", "kind": "subprocess",
+         "role": "Fingerprint de tecnologias."},
+        {"tool": "subfinder", "binary": "subfinder", "enable_attr": "enable_subfinder", "kind": "subprocess",
+         "role": "Enumeracion pasiva de subdominios."},
+        {"tool": "wafw00f", "binary": "wafw00f", "enable_attr": "enable_wafw00f", "kind": "subprocess",
+         "role": "Deteccion de WAF/CDN."},
+        {"tool": "katana", "binary": "katana", "enable_attr": "enable_katana", "kind": "subprocess",
+         "role": "Crawler con analisis de JS (SPA)."},
+        {"tool": "httpx", "binary": "httpx", "enable_attr": "enable_httpx", "kind": "subprocess",
+         "role": "Sondeo HTTP y metadatos."},
+        {"tool": "zap", "binary": "zap.bat", "enable_attr": "enable_zap", "kind": "subprocess",
+         "role": "DAST pasivo/activo OWASP ZAP."},
+        {"tool": "playwright", "binary": "", "enable_attr": "enable_browser", "kind": "python",
+         "module": "playwright", "role": "Auditoria de navegador (DOM/XSS cliente)."},
+        {"tool": "impacket", "binary": "", "enable_attr": None, "kind": "python",
+         "module": "impacket", "role": "Soporte de protocolos SMB/MSRPC en modulos de red."},
+    )
+
+    # P1: codigos de estado explicitos pedidos en el mandato.
+    STATUS_EXECUTED = "executed"
+    STATUS_MISSING = "skipped-missing-binary"
+    STATUS_FAILED = "failed-with-error"
+    STATUS_DISABLED = "disabled-by-policy"
+    STATUS_AVAILABLE = "available-not-run"
+
+    def _tool_binary_source(self, spec: dict[str, Any]) -> str:
+        """Ruta/binario detectado, o '' si falta. Cubre subprocess y dependencias python."""
+        if spec["kind"] == "python":
+            try:
+                import importlib.util
+                found = importlib.util.find_spec(spec["module"])
+            except Exception:
+                found = None
+            return spec["module"] if found is not None else ""
+        name = spec["tool"]
+        if name in {"katana", "httpx"}:
+            return self._resolve_binary(name, spec["binary"]) or ""
+        return self._resolve_binary(name, spec["binary"]) or shutil.which(spec["binary"]) or ""
+
+    def build_tool_inventory(self) -> list[dict[str, Any]]:
+        """P1: inventario con estado explicito de CADA herramienta integrada.
+
+        Antes de escanear no sabemos si una herramienta disponible llegara a
+        ejecutarse con exito, asi que el estado inicial es uno de:
+        disabled-by-policy, skipped-missing-binary o available-not-run.
+        finalize_tool_inventory() lo reconcilia luego con la observabilidad real.
+        """
+        inventory: list[dict[str, Any]] = []
+        policy = self.config.policy
+        for spec in self.INTEGRATED_TOOLS:
+            enable_attr = spec.get("enable_attr")
+            enabled = True if enable_attr is None else bool(getattr(policy, enable_attr, False))
+            if self.config.skip_external and spec["kind"] == "subprocess":
+                enabled = False
+            source = self._tool_binary_source(spec)
+            available = bool(source)
+            if not enabled:
+                status = self.STATUS_DISABLED
+            elif not available:
+                status = self.STATUS_MISSING
+            else:
+                status = self.STATUS_AVAILABLE
+            inventory.append({
+                "tool": spec["tool"],
+                "role": spec["role"],
+                "kind": spec["kind"],
+                "enabled": enabled,
+                "available": available,
+                "source": source,
+                "integrated": True,
+                "status": status,
+                "runs": 0,
+                "useful_runs": 0,
+                "failed_runs": 0,
+                "last_detail": "",
+            })
+        # Recursos auxiliares (no son herramientas invocables, pero su ausencia
+        # degrada resultados): se listan aparte para no falsear los estados.
+        for name, path, note in (
+            ("nuclei_templates", Path.home() / "nuclei-templates",
+             "Directorio local de plantillas Nuclei."),
+            ("zap_install_windows", Path(r"C:\Program Files\ZAP\Zed Attack Proxy\zap.bat"),
+             "Ruta Windows de OWASP ZAP usada cuando zap.bat no esta en PATH."),
+        ):
+            inventory.append({
+                "tool": name, "role": note, "kind": "resource",
+                "enabled": True, "available": path.exists(), "source": str(path),
+                "integrated": True,
+                "status": self.STATUS_AVAILABLE if path.exists() else self.STATUS_MISSING,
+                "runs": 0, "useful_runs": 0, "failed_runs": 0, "last_detail": "",
+            })
+        return inventory
+
+    def _reconcile_inventory_with_observability(
+        self, inventory: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """P1: cruza el inventario con external_tools_observability.jsonl.
+
+        Convierte 'available-not-run' en 'executed' o 'failed-with-error' segun lo
+        que realmente ocurrio, sin tocar las herramientas ausentes/deshabilitadas.
+        """
+        jsonl = REPORTS_DIR / "external_tools_observability.jsonl"
+        events: list[dict[str, Any]] = []
+        if jsonl.is_file():
+            for line in jsonl.read_text(encoding="utf-8", errors="ignore").splitlines():
+                try:
+                    events.append(json.loads(line))
+                except ValueError:
+                    continue
+        by_tool: dict[str, list[dict[str, Any]]] = {}
+        for ev in events:
+            key = str(ev.get("tool", "")).lower()
+            by_tool.setdefault(key, []).append(ev)
+        for item in inventory:
+            matched: list[dict[str, Any]] = []
+            name = item["tool"].lower()
+            for key, evs in by_tool.items():
+                if key == name or name in key or key in name:
+                    matched.extend(evs)
+            if not matched:
+                continue
+            runs = len(matched)
+            useful = sum(1 for e in matched if int(e.get("parsed_findings") or 0) > 0)
+            ok_runs = sum(1 for e in matched
+                          if e.get("returncode") in {0, None} and not e.get("timed_out"))
+            failed = sum(1 for e in matched
+                         if e.get("returncode") not in {0, None} or e.get("timed_out"))
+            item["runs"] = runs
+            item["useful_runs"] = useful
+            item["failed_runs"] = failed
+            if ok_runs:
+                item["status"] = self.STATUS_EXECUTED
+                item["last_detail"] = (
+                    f"{runs} ejecucion(es), {useful} con hallazgos"
+                    if useful else f"{runs} ejecucion(es), sin hallazgos utiles"
+                )
+            elif failed:
+                item["status"] = self.STATUS_FAILED
+                last = matched[-1]
+                item["last_detail"] = clean_text(
+                    last.get("empty_reason") or last.get("stderr_summary")
+                    or f"rc={last.get('returncode')} timeout={last.get('timed_out')}", 220
+                )
+        return inventory
+
+    def write_tool_inventory(self, inventory: list[dict[str, Any]] | None = None) -> None:
+        if inventory is None:
+            inventory = self.build_tool_inventory()
+        self._render_tool_inventory(inventory)
+
+    def finalize_tool_inventory(self) -> list[dict[str, Any]]:
+        """P1: reescribe el inventario tras el escaneo con el estado real y lo resume en consola."""
+        inventory = self._reconcile_inventory_with_observability(self.build_tool_inventory())
+        self._render_tool_inventory(inventory)
+        buckets = {
+            self.STATUS_EXECUTED: [], self.STATUS_FAILED: [], self.STATUS_MISSING: [],
+            self.STATUS_DISABLED: [], self.STATUS_AVAILABLE: [],
         }
-        tool_names = [
-            "nmap",
-            "nuclei",
-            "ffuf",
-            "whatweb",
-            "subfinder",
-            "wafw00f",
-            "katana",
-            "httpx",
-            "zap",
-            "zap.bat",
-            "zaproxy",
-        ]
-        for name in tool_names:
-            source = (
-                self._resolve_binary(name, name)
-                if name in {"katana", "httpx"}
-                else shutil.which(name)
-            ) or ""
-            inventory.append(
-                {
-                    "tool": name,
-                    "available": bool(source),
-                    "source": source,
-                    "integrated": True,
-                    "notes": "",
-                }
-            )
-        for name, path in special_paths.items():
-            inventory.append(
-                {
-                    "tool": name,
-                    "available": path.exists(),
-                    "source": str(path),
-                    "integrated": True,
-                    "notes": self._tool_inventory_note(name),
-                }
-            )
+        for item in inventory:
+            if item["kind"] == "resource":
+                continue
+            buckets.setdefault(item["status"], []).append(item["tool"])
+        Console.ok(
+            "Inventario de herramientas (P1): "
+            f"ejecutadas={len(buckets[self.STATUS_EXECUTED])} "
+            f"fallidas={len(buckets[self.STATUS_FAILED])} "
+            f"ausentes={len(buckets[self.STATUS_MISSING])} "
+            f"deshabilitadas={len(buckets[self.STATUS_DISABLED])}"
+        )
+        if buckets[self.STATUS_FAILED]:
+            Console.warn(f"Herramientas con error: {', '.join(buckets[self.STATUS_FAILED])}")
+        if buckets[self.STATUS_MISSING]:
+            Console.warn(f"Herramientas ausentes (binario no encontrado): {', '.join(buckets[self.STATUS_MISSING])}")
+        return inventory
+
+    def _render_tool_inventory(self, inventory: list[dict[str, Any]]) -> None:
+        status_css = {
+            self.STATUS_EXECUTED: "ok", self.STATUS_AVAILABLE: "ok",
+            self.STATUS_FAILED: "no", self.STATUS_MISSING: "no",
+            self.STATUS_DISABLED: "muted",
+        }
         try:
             REPORTS_DIR.mkdir(parents=True, exist_ok=True)
             out = REPORTS_DIR / "tool_inventory.json"
@@ -2875,33 +3120,32 @@ class ExternalTools:
                 "<!doctype html><meta charset='utf-8'><title>Scan Titan - Inventario de Herramientas</title>",
                 "<style>body{font-family:Segoe UI,Arial;background:#0f172a;color:#e5e7eb;padding:24px}"
                 "table{border-collapse:collapse;width:100%;font-size:13px}th,td{border:1px solid #334155;padding:8px}"
-                "th{background:#111827}.yes{color:#22c55e}.no{color:#f87171}code{color:#93c5fd}</style>",
+                "th{background:#111827}.ok{color:#22c55e}.no{color:#f87171}.muted{color:#94a3b8}code{color:#93c5fd}</style>",
                 "<h1>Scan Titan - Inventario de Herramientas</h1>",
-                "<table><thead><tr><th>Herramienta</th><th>Disponible</th><th>Integrada</th><th>Fuente</th><th>Notas</th></tr></thead><tbody>",
+                "<p>Estados: executed, failed-with-error, skipped-missing-binary, disabled-by-policy, available-not-run.</p>",
+                "<table><thead><tr><th>Herramienta</th><th>Rol</th><th>Tipo</th><th>Habilitada</th>"
+                "<th>Estado</th><th>Ejec.</th><th>Utiles</th><th>Fallos</th><th>Fuente</th><th>Detalle</th></tr></thead><tbody>",
             ]
             for item in inventory:
-                available = "si" if item["available"] else "no"
-                integrated = "si" if item["integrated"] else "no"
+                css = status_css.get(item["status"], "muted")
                 page.append(
                     "<tr>"
                     f"<td>{html.escape(str(item['tool']))}</td>"
-                    f"<td class='{available}'>{available}</td>"
-                    f"<td class='{integrated}'>{integrated}</td>"
+                    f"<td>{html.escape(str(item.get('role','')))}</td>"
+                    f"<td>{html.escape(str(item.get('kind','')))}</td>"
+                    f"<td>{'si' if item.get('enabled') else 'no'}</td>"
+                    f"<td class='{css}'>{html.escape(str(item['status']))}</td>"
+                    f"<td>{item.get('runs',0)}</td>"
+                    f"<td>{item.get('useful_runs',0)}</td>"
+                    f"<td>{item.get('failed_runs',0)}</td>"
                     f"<td><code>{html.escape(str(item['source']))}</code></td>"
-                    f"<td>{html.escape(str(item['notes']))}</td>"
+                    f"<td>{html.escape(str(item.get('last_detail','')))}</td>"
                     "</tr>"
                 )
             page.append("</tbody></table>")
             (REPORTS_DIR / "Tool_Inventory.html").write_text("\n".join(page), encoding="utf-8")
         except Exception as exc:
             Console.warn(f"No se pudo escribir el inventario de herramientas: {exc}")
-
-    def _tool_inventory_note(self, name: str) -> str:
-        if name == "nuclei_templates":
-            return "Directorio local de plantillas Nuclei."
-        if name == "zap_windows":
-            return "Ruta de instalacion Windows de OWASP ZAP usada cuando zap.bat no esta en PATH."
-        return ""
 
     async def run(self, ctx: ScanContext) -> list[Finding]:
         if self.config.skip_external:
@@ -3398,6 +3642,19 @@ class ExternalTools:
         if not binary:
             Console.warn("ffuf no encontrado en PATH")
             return []
+        # P2/seguridad: medir el soft-404 ANTES de construir la wordlist. En un
+        # origen catch-all (SPA que responde 2xx a toda ruta) el fuzzing solo
+        # produce ruido y, con decenas de miles de peticiones, puede tumbar el
+        # objetivo. Se omite ffuf por completo (otros modulos cubren las rutas
+        # curadas), evitando el cuello de botella y el riesgo de DoS.
+        soft404_signature = await self._ffuf_soft404_signature(ctx)
+        if self._ffuf_signature_is_catch_all(soft404_signature):
+            Console.ok(
+                "FFUF omitido: origen catch-all (rutas inexistentes devuelven 2xx "
+                "identico); el fuzzing solo generaria ruido y carga sobre el objetivo"
+            )
+            ctx.recon.setdefault("efficiency_notes", []).append("ffuf: omitido por origen catch-all")
+            return []
         wordlist = self._write_ffuf_wordlist(ctx)
         if not wordlist.read_text(encoding="utf-8").strip():
             wordlist.unlink(missing_ok=True)
@@ -3410,7 +3667,6 @@ class ExternalTools:
         # supplied login/deep-link path hides sibling routes and produced very
         # incomplete recon on targets such as /app/login.
         target_url = urllib.parse.urljoin(self._origin_url(ctx.target.url), "FUZZ")
-        soft404_signature = await self._ffuf_soft404_signature(ctx)
         filter_args = self._ffuf_filter_args(soft404_signature)
         cmd = [
             binary,
@@ -5187,6 +5443,19 @@ class ExternalTools:
         }
         ctx.recon["ffuf_soft404_signature"] = signature
         return signature
+
+    def _ffuf_signature_is_catch_all(self, signature: dict[str, Any]) -> bool:
+        """P2: True si 3 rutas inexistentes devolvieron el mismo 2xx/3xx con tamaño
+        casi idéntico (origen catch-all / SPA). El fuzzing masivo ahí no aporta."""
+        if not signature:
+            return False
+        status = int(signature.get("status") or 0)
+        if not (200 <= status < 400):
+            return False
+        size_min = int(signature.get("size_min") or 0)
+        size_max = int(signature.get("size_max") or 0)
+        tolerance = int(signature.get("size_tolerance") or 0)
+        return (size_max - size_min) <= max(16, tolerance * 3)
 
     def _ffuf_filter_args(self, signature: dict[str, Any]) -> list[str]:
         if not signature:
@@ -7583,15 +7852,29 @@ class ScanTitan:
         try:
             self.telemetry.phase("target_loading", "carga de targets sin limpieza implicita")
             targets = TargetLoader(self.config).load()
-            # F-07: descartar objetivos fuera del alcance autorizado antes de
-            # lanzar cualquier subproceso contra ellos.
+            # F-07/P3: descartar objetivos fuera del alcance autorizado antes de
+            # lanzar cualquier subproceso contra ellos. El alcance (scope.txt /
+            # --scope / config) gobierna QUE se permite atacar; es independiente de
+            # targets.txt (QUE escanear) y NO afecta a las operaciones de
+            # mantenimiento (actualizacion de plantillas/dependencias), que no van
+            # dirigidas a un host del engagement.
             if self.config.scope_guard.active:
+                Console.ok(
+                    f"Guardia de alcance ACTIVO | origen={getattr(self.config, 'scope_source', '-')} | "
+                    f"inclusiones={len(self.config.scope_guard.includes)} "
+                    f"exclusiones={len(self.config.scope_guard.excludes)}"
+                )
                 in_scope, out_scope = [], []
                 for t in targets:
                     (in_scope if self.config.scope_guard.allows(t.host, t.ip) else out_scope).append(t)
                 for t in out_scope:
                     Console.warn(f"Objetivo fuera de alcance, omitido por el guardia interno: {t.display}")
                 targets = in_scope
+            else:
+                Console.step(
+                    f"Guardia de alcance SIN restriccion ({getattr(self.config, 'scope_source', '-')}); "
+                    f"se escanean todos los objetivos de la lista"
+                )
             # F-09: checkpoint reanudable. Cada objetivo completado se persiste al
             # instante; con --resume se omiten los ya hechos y se conservan sus
             # resultados para el reporte final.
@@ -7606,6 +7889,11 @@ class ScanTitan:
                         f"{len(pending)} pendiente(s)"
                     )
                     targets = pending
+                else:
+                    # Sin checkpoint reutilizable para estos objetivos: se parte de
+                    # cero y se limpia cualquier archivo de otra ejecucion, para que
+                    # el reporte parcial no mezcle resultados ajenos.
+                    self._reset_checkpoint(targets)
             else:
                 self._reset_checkpoint(targets)
             if not targets and self._preloaded_results:
@@ -7679,6 +7967,9 @@ class ScanTitan:
             valid_results = list(self._preloaded_results) + [item for item in results if item]
             if valid_results:
                 self._write_reports(valid_results)
+            # P1: reconciliar el inventario con la ejecucion real (executed/failed/missing).
+            with contextlib.suppress(Exception):
+                self.external.finalize_tool_inventory()
             self.state.save()
             self.telemetry.set_counts_from_records(self.state.active_records())
             self.print_dashboard()
@@ -7751,6 +8042,48 @@ class ScanTitan:
         except OSError as exc:  # el checkpoint es best-effort, nunca bloquea el escaneo
             Console.warn(f"No se pudo inicializar el checkpoint: {clean_text(exc, 160)}")
 
+    def _serialize_result(self, result: dict[str, Any]) -> dict[str, Any]:
+        """F-09: proyecta un resultado a JSON (Target/Finding son dataclasses; Path -> str)."""
+        target = result.get("target")
+        findings = result.get("findings") or []
+        report = result.get("report")
+        return {
+            "target": dataclasses.asdict(target) if dataclasses.is_dataclass(target) else target,
+            "findings": [dataclasses.asdict(f) if dataclasses.is_dataclass(f) else f for f in findings],
+            "duration": result.get("duration") or 0.0,
+            "report": str(report) if report is not None else "",
+            "timestamp": result.get("timestamp", ""),
+        }
+
+    def _deserialize_result(self, data: dict[str, Any]) -> dict[str, Any] | None:
+        """F-09: reconstruye objetos Target/Finding para que _write_reports no cambie."""
+        if not isinstance(data, dict):
+            return None
+        tgt = data.get("target")
+        try:
+            if isinstance(tgt, dict):
+                tnames = {f.name for f in dataclasses.fields(Target)}
+                target = Target(**{k: v for k, v in tgt.items() if k in tnames})
+            elif isinstance(tgt, Target):
+                target = tgt
+            else:
+                return None
+            fnames = {f.name for f in dataclasses.fields(Finding)}
+            findings = [
+                Finding(**{k: v for k, v in fd.items() if k in fnames})
+                for fd in (data.get("findings") or [])
+                if isinstance(fd, dict)
+            ]
+        except (TypeError, ValueError):
+            return None
+        return {
+            "target": target,
+            "findings": findings,
+            "duration": data.get("duration") or 0.0,
+            "report": Path(data["report"]) if data.get("report") else REPORTS_DIR,
+            "timestamp": data.get("timestamp", ""),
+        }
+
     def _load_checkpoint(self, targets: list[Target]) -> dict[str, dict[str, Any]]:
         try:
             data = json.loads(self._checkpoint_path.read_text(encoding="utf-8"))
@@ -7761,7 +8094,14 @@ class ScanTitan:
             Console.warn("El checkpoint corresponde a otro conjunto de objetivos; se ignora")
             return {}
         results = data.get("results", {})
-        return {k: v for k, v in results.items() if isinstance(v, dict)} if isinstance(results, dict) else {}
+        if not isinstance(results, dict):
+            return {}
+        restored: dict[str, dict[str, Any]] = {}
+        for key, value in results.items():
+            recovered = self._deserialize_result(value)
+            if recovered is not None:
+                restored[key] = recovered
+        return restored
 
     def _append_checkpoint(self, target: Target, result: dict[str, Any] | None) -> None:
         if not result:
@@ -7774,11 +8114,12 @@ class ScanTitan:
             results = data.get("results")
             if not isinstance(results, dict):
                 results = {}
-            results[target.display] = result
+            results[target.display] = self._serialize_result(result)
             data["results"] = results
             data["generated"] = now_text()
             temporary = self._checkpoint_path.with_suffix(".json.tmp")
-            temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            # default=str: un valor atipico en validation nunca rompe el checkpoint.
+            temporary.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8")
             temporary.replace(self._checkpoint_path)
         except (OSError, TypeError, ValueError) as exc:
             Console.warn(f"No se pudo actualizar el checkpoint de {target.display}: {clean_text(exc, 160)}")
@@ -7787,7 +8128,8 @@ class ScanTitan:
         """F-09: ante corte, escribe un reporte con los objetivos ya completados."""
         try:
             data = json.loads(self._checkpoint_path.read_text(encoding="utf-8"))
-            results = [v for v in data.get("results", {}).values() if isinstance(v, dict)]
+            raw = data.get("results", {}).values() if isinstance(data.get("results"), dict) else []
+            results = [r for r in (self._deserialize_result(v) for v in raw) if r is not None]
         except (OSError, ValueError):
             results = []
         if not results:
@@ -7798,6 +8140,8 @@ class ScanTitan:
             return
         try:
             self._write_reports(results)
+            with contextlib.suppress(Exception):
+                self.external.finalize_tool_inventory()
             Console.ok(
                 f"Escaneo {reason}: reporte PARCIAL con {len(results)} objetivo(s) completado(s). "
                 f"Use --resume para terminar los pendientes."
@@ -7844,6 +8188,40 @@ class ScanTitan:
                               paused=self.config.runtime_control.is_paused)
                 last_pulse = now
             await asyncio.sleep(2.0)
+
+    # Backoff del chequeo de salud: cubre el arranque en frio tipico de dynos
+    # dormidos (Heroku/Render) sin castigar a un objetivo sano (primer intento 0s).
+    HEALTH_BACKOFFS = (0.0, 1.5, 3.0, 5.0, 8.0)
+
+    async def _probe_target_health(self, http: "AsyncHttpClient", url: str) -> tuple[Any, dict[str, Any]]:
+        """Sondea la raiz con reintentos escalonados antes de escanear.
+
+        Un solo fallo no basta para marcar un objetivo como inalcanzable: muchos
+        hosts (free-tier) despiertan en segundos. Devuelve (respuesta, salud) y
+        'calienta' la conexion para que los modulos posteriores no fallen a ratos.
+        """
+        attempts = 0
+        last = None
+        for delay in self.HEALTH_BACKOFFS:
+            if self.config.runtime_control.finish_requested:
+                break
+            if delay:
+                await asyncio.sleep(delay)
+            attempts += 1
+            resp = await http.request("GET", url, allow_redirects=False)
+            last = resp if resp is not None else last
+            status = int(getattr(resp, "status", 0) or 0) if resp is not None else 0
+            if resp is not None and 0 < status < 500:
+                return resp, {
+                    "state": "observed", "url": url, "attempts": attempts,
+                    "warmed_up": attempts > 1, "status": status,
+                }
+        status = int(getattr(last, "status", 0) or 0) if last is not None else None
+        state = "degraded" if last is not None else "unreachable"
+        return last, {
+            "state": state, "url": url, "attempts": attempts,
+            "warmed_up": False, "status": status,
+        }
 
     async def _scan_target_guarded(
         self,
@@ -7979,11 +8357,23 @@ class ScanTitan:
             ctx.sessions = sessions
             ctx.injection_validator = InjectionValidator()
             ctx.recon['session_profiles'] = sessions.summary()
-            web_probe = await http.request('GET', target.url, allow_redirects=False)
-            if web_probe is None:
-                web_probe = await http.request('GET', target.url, allow_redirects=False)
-            ctx.recon['http_availability'] = {'state': 'observed' if web_probe else 'unreachable',
-                                              'url': target.url}
+            web_probe, health = await self._probe_target_health(http, target.url)
+            ctx.recon['http_availability'] = health
+            if health.get('warmed_up') and health['state'] == 'observed':
+                Console.ok(
+                    f"Objetivo respondio tras {health['attempts']} intento(s) "
+                    f"(posible arranque en frio): {target.display}"
+                )
+            if health['state'] != 'observed':
+                aviso = (
+                    f"AVISO: {target.display} no respondio de forma fiable "
+                    f"(estado={health['state']}, intentos={health['attempts']}, "
+                    f"ultimo_status={health.get('status')}). El objetivo puede estar caido, "
+                    f"dormido o degradado: el informe podria quedar incompleto por el objetivo, "
+                    f"no por el escaner."
+                )
+                Console.warn(aviso)
+                self.telemetry.state['last_warning'] = aviso
             findings: list[Finding] = []
             if self.config.include_recon_info_findings:
                 findings.append(build_target_classification_finding(target))
@@ -8276,7 +8666,14 @@ class ScanTitan:
                 if isinstance(completed, list) and module.name not in completed:
                     completed.append(module.name)
             self.telemetry.module_end(module.name, findings, status, target=ctx.target.display)
-            Console.ok(f"{module.name}: {len(findings)} hallazgo(s) en {time.monotonic() - started:.1f}s")
+            # F-04: contar reportables (severidad > Info) aparte de informativos,
+            # para que la linea por modulo cuadre con el resumen global.
+            info_n = sum(1 for f in findings if normalize_severity(getattr(f, "severity", "Info")) == "Info")
+            report_n = len(findings) - info_n
+            detalle = f"{report_n} hallazgo(s)"
+            if info_n:
+                detalle += f" (+{info_n} informativo(s))"
+            Console.ok(f"{module.name}: {detalle} en {time.monotonic() - started:.1f}s")
             return findings
         except asyncio.TimeoutError:
             Console.warn(f"{module.name}: timeout del modulo despues de {timeout}s")
@@ -8594,6 +8991,9 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--monitor", action="store_true", help="Abrir monitor live de solo lectura desde el lanzador raiz")
     parser.add_argument("--dashboard", action="store_true", help="Generar dashboard HTML desde reportes existentes")
     parser.add_argument("--health-check", action="store_true", help="Validar estructura, imports y herramientas externas")
+    parser.add_argument("--tool-inventory", action="store_true",
+                        help="P1: listar el estado de cada herramienta integrada "
+                             "(executed/failed/skipped-missing-binary/disabled) y escribir el inventario, sin escanear")
     parser.add_argument("--retest", metavar="IDS", help="Reprobar hallazgos registrados: IDs STV separados por coma, all o target=<texto> (lanzador raiz)")
     return parser
 
@@ -8604,6 +9004,28 @@ async def async_main(argv: list[str] | None = None) -> int:
     Console.banner()
     config = RuntimeConfig(args)
     scanner = ScanTitan(config)
+    if getattr(args, "tool_inventory", False):
+        # P1: diagnostico barato, sin red ni escaneo: estado actual de cada herramienta.
+        inventory = scanner.external.build_tool_inventory()
+        scanner.external.write_tool_inventory(inventory)
+        for item in inventory:
+            if item["kind"] == "resource":
+                continue
+            Console.step(
+                f"{item['tool']:<11} {item['status']:<24} "
+                f"habilitada={'si' if item['enabled'] else 'no':<3} "
+                f"fuente={item['source'] or '-'}"
+            )
+        missing = [i["tool"] for i in inventory
+                   if i["kind"] != "resource" and i["status"] == scanner.external.STATUS_MISSING]
+        disabled = [i["tool"] for i in inventory
+                    if i["kind"] != "resource" and i["status"] == scanner.external.STATUS_DISABLED]
+        Console.ok(f"Inventario escrito en {REPORTS_DIR / 'Tool_Inventory.html'}")
+        if missing:
+            Console.warn(f"Ausentes (binario no encontrado): {', '.join(missing)}")
+        if disabled:
+            Console.warn(f"Deshabilitadas por politica/omitidas: {', '.join(disabled)}")
+        return 0
     return await scanner.run()
 
 

@@ -214,10 +214,44 @@ Las 9 fallas quedaron corregidas, con tests y validación. Resumen por falla y c
   F-09  CORREGIDA  Checkpoint por objetivo + --resume + reporte parcial ante corte.
                    commit (F-09).
 
+SEGUNDA PASADA DE VERIFICACION (2026-12-16) - fallas encontradas al ejecutar de
+verdad contra un fixture vulnerable local (127.0.0.1) y corregidas:
+
+  F-10  CORREGIDA  injection_validation.DB_ERRORS no reconocia errores de SQLite /
+                   Node / Sequelize. OWASP Juice Shop corre sobre Node+Sequelize+
+                   SQLite, asi que su error de SQLi ("SQLITE_ERROR ... syntax error")
+                   NO se detectaba ni por GET ni por el cuerpo de F-02: el benchmark
+                   habria dado 0 SQLi aunque el fallo exista. Se anadieron firmas
+                   SQLITE_(ERROR|CONSTRAINT|...), Sequelize*Error, "unrecognized
+                   token", 'near "...": syntax error' (especificas, bajo FP).
+  F-11  CORREGIDA  InjectionValidator.validate() solo reproducia por GET; cualquier
+                   hallazgo con metodo != GET devolvia INCONCLUSIVE/unsupported_replay.
+                   La SQLi de cuerpo (F-02) es POST, asi que quedaba "Por validar" y
+                   quality_rules la EXCLUIA del reporte (exige state=CONFIRMED). Es
+                   decir: F-02 generaba el hallazgo pero nunca llegaba al informe.
+                   Nuevo _validate_body_replay: reproduce el cuerpo JSON (control vs
+                   payload), confirma solo si la firma de BD aparece y se repite.
+                   El modulo sqli adjunta validation.body_replay para el replay.
+  F-12  CORREGIDA  F-09 estaba roto de raiz: el resultado por objetivo contiene
+                   objetos Target y Path no serializables, asi que _append_checkpoint
+                   fallaba SIEMPRE ("Object of type Target is not JSON serializable"),
+                   el checkpoint quedaba vacio y --resume no saltaba nada. Se anadio
+                   _serialize_result/_deserialize_result (dataclasses.asdict + rebuild
+                   de Target/Finding) y json.dumps(default=str). Verificado: run normal
+                   persiste el objetivo; --resume lo detecta y salta (0 pendientes).
+  F-04b CORREGIDA  Gap de F-04: la linea de consola por modulo "[+] modulo: N
+                   hallazgo(s)" (Main.py) seguia mostrando el conteo crudo (incluia
+                   Info). Ahora separa reportables de informativos como el evento MODULE.
+
 VALIDACION:
-  - Suite completa: 292 tests OK (se anadieron tests de catch-all, scope guard y checkpoint).
+  - Suite completa: 301 tests OK, 3 skipped (Playwright). Nuevos: test_sqli_body
+    (firmas SQLite/Sequelize, deteccion y dedupe en cuerpo, replay del validador)
+    y test_resume_checkpoint reescrito con objetos reales (round-trip Target/Finding).
+  - Ejecucion real contra fixture local 127.0.0.1: la SQLi de login POST/JSON aparece
+    como VULN CRITICA con "Independent replay: CONFIRMED (body_json_db_error)"; CORS
+    comodin, /metrics y cabeceras tambien. Checkpoint persiste y --resume funciona.
   - python main.py --health-check: "La plantilla Scan Titan esta lista".
-  - Version subida a 22.6.2 en los 5 marcadores; CHANGELOG actualizado.
+  - Version 22.6.2 en los 5 marcadores; CHANGELOG actualizado.
 
 PENDIENTE DE MEDICION (no es una falla del codigo):
   - Re-ejecutar el benchmark contra un Juice Shop LOCAL (objetivo propio) con el

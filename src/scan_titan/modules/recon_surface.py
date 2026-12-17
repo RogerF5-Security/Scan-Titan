@@ -25,6 +25,8 @@ from .common import (
 class ReconSurfaceModule(VulnerabilityModule):
     name = "recon_surface"
     WORDLIST_HIT_STATUSES = {200, 301, 302, 403, 500}
+    # P2: tope absoluto de rutas en origen catch-all (no escala con el presupuesto).
+    CATCH_ALL_PATH_CAP = 120
 
     DEFAULT_PATHS = [
         "/admin",
@@ -102,17 +104,25 @@ class ReconSurfaceModule(VulnerabilityModule):
         lock = asyncio.Lock()
         soft_404 = await self._soft_404_baseline(ctx)
 
-        # F-05: recortar el diccionario en orígenes catch-all (SPA/router comodín),
-        # donde recorrerlo entero solo produce soft-404 y gasta minutos.
+        # F-05/P2: en orígenes catch-all (SPA/router comodín) recorrer el diccionario
+        # entero solo produce soft-404 y gasta minutos. El tope NO puede escalar con
+        # el presupuesto (--full lo lleva a decenas de miles): se usa un tope ABSOLUTO
+        # y, sobre todo, se PRIORIZAN las rutas curadas y sensibles en vez de quedarse
+        # con las primeras entradas del wordlist (que suelen ser basura generada como
+        # /%00.ext1.ext2). Así el módulo sigue detectando /admin, /.git, /.env, etc.
         if len(raw_paths) >= 200 and await SoftNotFoundOracle.for_context(ctx).is_catch_all(ctx.target.url):
-            cap = min(len(paths), max(40, int(path_budget * 0.15)))
+            total_before = len(paths)
+            sensitive_hits = [p for p in paths if any(m in p.lower() for m in self.SENSITIVE)]
+            curated = list(dict.fromkeys(self.DEFAULT_PATHS + sensitive_hits))
+            cap = min(len(curated), self.CATCH_ALL_PATH_CAP)
+            paths = curated[:cap]
             ctx.recon["catch_all_origin"] = sorted(
                 set(ctx.recon.get("catch_all_origin", []) + [self.name])
             )
             ctx.recon.setdefault("efficiency_notes", []).append(
-                f"{self.name}: origen catch-all, diccionario recortado de {len(paths)} a {cap} rutas"
+                f"{self.name}: origen catch-all, diccionario recortado de {total_before} "
+                f"a {len(paths)} rutas curadas/sensibles"
             )
-            paths = paths[:cap]
 
         async def probe(path: str) -> None:
             nonlocal tested

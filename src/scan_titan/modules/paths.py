@@ -24,6 +24,10 @@ class PathDiscoveryModule(VulnerabilityModule):
     WORDLIST_HIT_STATUSES = {200, 301, 302, 403, 500}
     # F-05: umbral de diccionario a partir del cual se recorta en catch-all.
     CATCH_ALL_MIN_DICT = 200
+    # P2: tope ABSOLUTO de rutas en catch-all. No puede escalar con el presupuesto
+    # (--full lleva max_tests a 50000; el 15% daba 7500 rutas inútiles). Las rutas
+    # ya vienen priorizadas (HIGH_VALUE primero), así que este tope las conserva.
+    CATCH_ALL_PATH_CAP = 150
 
     DEFAULT_PATHS = [
         "/admin",
@@ -128,7 +132,7 @@ class PathDiscoveryModule(VulnerabilityModule):
         # Solo se activa con diccionarios grandes: con listas pequeñas el ahorro
         # es nulo y conviene probarlas enteras.
         if len(raw_paths) >= self.CATCH_ALL_MIN_DICT and await oracle.is_catch_all(ctx.target.url):
-            catch_all_cap = min(len(paths), max(40, int(ctx.limits.max_tests_per_module * 0.15)))
+            catch_all_cap = min(len(paths), self.CATCH_ALL_PATH_CAP)
             ctx.recon["catch_all_origin"] = sorted(
                 set(ctx.recon.get("catch_all_origin", []) + [self.name])
             )

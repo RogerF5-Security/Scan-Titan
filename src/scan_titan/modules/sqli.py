@@ -248,7 +248,10 @@ class SqliModule(VulnerabilityModule):
         tested = 0
         timeout = min(ctx.limits.timeout, 8)
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        reported_urls: set[str] = set()
         for url, method, base_body, fields in candidates:
+            if url in reported_urls:
+                continue  # un endpoint puede llegar como endpoint y como login_form
             baseline = await ctx.http.request(
                 method, url, data=json.dumps(base_body), headers=headers, timeout=timeout
             )
@@ -295,11 +298,24 @@ class SqliModule(VulnerabilityModule):
                             confidence="high",
                             evidence_strength="strong",
                             false_positive_risk="low",
+                            # Metadatos para que InjectionValidator reproduzca el
+                            # cuerpo JSON (la revalidación por GET no aplica aquí).
+                            validation={
+                                "body_replay": {
+                                    "url": url,
+                                    "method": method,
+                                    "base_body": base_body,
+                                    "field": field,
+                                    "payload": payload,
+                                    "content_type": "application/json",
+                                }
+                            },
                         )
                     )
                     hit_found = True
                     break
                 if hit_found:
+                    reported_urls.add(url)
                     break  # un hallazgo por endpoint basta
         return findings
 

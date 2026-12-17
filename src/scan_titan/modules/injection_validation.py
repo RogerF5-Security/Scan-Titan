@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
+import json
 import re
 from difflib import SequenceMatcher
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -26,6 +27,13 @@ DB_ERRORS = re.compile(
     r"unclosed quotation mark after the character string|"
     r"unterminated quoted string at or near|"
     r"(?:sqlite3?\.(?:OperationalError|DatabaseError)|org\.postgresql\.util\.PSQLException)|"
+    # SQLite / Node.js ORMs (Sequelize, knex, better-sqlite3): apps como OWASP
+    # Juice Shop filtan errores con estas firmas. Son específicas del motor, de
+    # bajo riesgo de falso positivo, y habilitan la detección error-based ahí.
+    r"SQLITE_(?:ERROR|CONSTRAINT|MISMATCH|RANGE|NOTADB)\b|"
+    r"\bSequelize(?:Database|Connection|Base)Error\b|"
+    r"\bunrecognized token:|\bno such column:|"
+    r'near "[^"]*": syntax error|'
     r"(?:SQLServerException|SqlException):", re.I)
 
 
@@ -194,11 +202,75 @@ class InjectionValidator:
             ctx.heartbeat("injection_validation", finding.validation["reason"], len(self.cache), 0)
         return findings
 
+    async def _validate_body_replay(self, ctx, f, replay):
+        """F-02: confirma SQLi error-based en cuerpo JSON reproduciendo la petición.
+
+        Control (cuerpo seguro) vs prueba (campo con payload); confirma solo si la
+        firma de error de BD aparece tras el payload y se reproduce en un segundo
+        intento. Mismo origen obligatorio; nunca se confirma por diferencia de tamaño.
+        """
+        verdict = {"version": VALIDATION_VERSION, "state": "INCONCLUSIVE", "reason": "unsupported_replay"}
+        url = replay.get("url")
+        method = (replay.get("method") or "POST").upper()
+        base_body = replay.get("base_body") or {}
+        field = replay.get("field")
+        payload = replay.get("payload")
+        if not url or not field or payload is None or not isinstance(base_body, dict):
+            return verdict
+        p, target = urlsplit(url), urlsplit(ctx.target.url)
+        if (p.scheme, p.netloc) != (target.scheme, target.netloc):
+            verdict["reason"] = "out_of_origin_replay"
+            return verdict
+        headers = {"Content-Type": replay.get("content_type") or "application/json",
+                   "Accept": "application/json"}
+        try:
+            baseline = await ctx.http.request(method, url, data=json.dumps(base_body),
+                                              headers=headers, allow_redirects=False)
+        except TypeError:
+            # Cliente sin soporte de cuerpo: no se puede revalidar.
+            return verdict
+        if baseline and DB_ERRORS.search(str(getattr(baseline, "text", "") or "")):
+            verdict["reason"] = "baseline_db_error"  # el control ya erra: no fiable
+            return verdict
+        probe_body = dict(base_body)
+        probe_body[field] = payload
+        probe = await ctx.http.request(method, url, data=json.dumps(probe_body),
+                                       headers=headers, allow_redirects=False)
+        if not probe:
+            verdict["reason"] = "no_probe_response"
+            return verdict
+        hit = DB_ERRORS.search(str(getattr(probe, "text", "") or "").replace(str(payload), ""))
+        if not hit:
+            verdict["reason"] = "db_error_not_reproduced"
+            return verdict
+        repeat = await ctx.http.request(method, url, data=json.dumps(probe_body),
+                                        headers=headers, allow_redirects=False)
+        if not (repeat and DB_ERRORS.search(str(getattr(repeat, "text", "") or "").replace(str(payload), ""))):
+            verdict["reason"] = "db_error_unstable"
+            return verdict
+        verdict.update(
+            state="CONFIRMED",
+            reason="body_json_db_error",
+            probe_url=url,
+            payload=f.payload,
+            db_signature=hit.group()[:80],
+            requests={
+                "baseline": f"{method} {url} (cuerpo control)",
+                "probe": f"{method} {url} (campo {field} con payload)",
+            },
+        )
+        return verdict
+
     async def validate(self, ctx, f, family):
         verdict = {"version": VALIDATION_VERSION, "state": "INCONCLUSIVE", "reason": "unsupported_replay"}
         if f.source == "stored_xss" and f.validation.get("proof") == "independent_reload_browser_dialog":
             verdict.update(state="CONFIRMED", reason="browser_execution")
             return verdict
+        # F-02: replay diferencial de inyección en cuerpo JSON (POST/PUT/PATCH).
+        # El replay por GET no aplica; se reproduce el cuerpo con y sin payload.
+        body_replay = (f.validation or {}).get("body_replay")
+        if body_replay:
+            return await self._validate_body_replay(ctx, f, body_replay)
         if (f.method or "GET").upper() != "GET":
             # Stored XSS has its own actual browser execution proof.
             if f.source == "stored_xss" and f.browser_artifact and "execut" in f.evidence.lower():

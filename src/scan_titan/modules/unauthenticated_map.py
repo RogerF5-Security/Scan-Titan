@@ -107,6 +107,8 @@ class UnauthenticatedMapModule(VulnerabilityModule):
 
     RESIDUE_EXTENSIONS = (".save", ".bak", ".backup", ".old", ".orig", ".tmp", "~", ".swp")
     DIRECTORY_INDEX_MARKERS = ("index of /", "parent directory")
+    # P2: tope ABSOLUTO en catch-all (no escala con --full). DEFAULT_PATHS van primero.
+    CATCH_ALL_PATH_CAP = 150
 
     async def run(self, ctx: ScanContext) -> list[Finding]:
         findings: list[Finding] = []
@@ -114,7 +116,7 @@ class UnauthenticatedMapModule(VulnerabilityModule):
         candidates = self._candidate_paths(ctx)
         # F-05: recortar el diccionario en orígenes catch-all (SPA/router comodín).
         if len(candidates) >= 200 and await SoftNotFoundOracle.for_context(ctx).is_catch_all(ctx.target.url):
-            cap = min(len(candidates), max(40, int(ctx.limits.max_tests_per_module * 0.15)))
+            cap = min(len(candidates), self.CATCH_ALL_PATH_CAP)
             ctx.recon["catch_all_origin"] = sorted(
                 set(ctx.recon.get("catch_all_origin", []) + [self.name])
             )
