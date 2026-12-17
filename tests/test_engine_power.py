@@ -210,3 +210,43 @@ class ZapUpgradeTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NmapHttpPathVerificationTests(unittest.IsolatedAsyncioTestCase):
+    """Un NSE HTTP que da por accesible una ruta se confirma o descarta con GET."""
+
+    XML = nmap_xml(
+        "443", "https",
+        '<script id="http-vuln-cve2010-0738" output="&#10;  /jmx-console/: Authentication was not required&#10;"/>',
+        tunnel="ssl",
+    )
+
+    @staticmethod
+    def _http(handler):
+        async def request(method, url, allow_redirects=True, **_kwargs):
+            status, text = handler(url)
+            return SimpleNamespace(status=status, text=text, body_len=len(text), url=url,
+                                   headers={"Location": "https://app.example.test/login/"} if status == 302 else {})
+        return SimpleNamespace(request=request)
+
+    async def test_catch_all_redirect_is_discarded_not_reported(self):
+        tools = external_tools()
+        ctx = SimpleNamespace(target=target(), recon={}, http=self._http(lambda url: (302, "")))
+        findings = await tools._verify_nmap_http_paths(ctx, self.XML, "network_vulnerability_scan")
+        self.assertEqual(findings, [])
+        self.assertEqual(ctx.recon["nmap_discarded"][0]["script"], "http-vuln-cve2010-0738")
+
+    async def test_real_console_distinct_from_missing_route_is_reported_high(self):
+        tools = external_tools()
+
+        def handler(url):
+            if url.endswith("/jmx-console/"):
+                return 200, "<html><title>JBoss JMX Management Console</title>ObjectName MBean list</html>"
+            return 404, "<html>Not Found</html>"
+
+        ctx = SimpleNamespace(target=target(), recon={}, http=self._http(handler))
+        findings = await tools._verify_nmap_http_paths(ctx, self.XML, "network_vulnerability_scan")
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].severity, "High")
+        self.assertEqual(findings[0].confidence, "high")
+        self.assertTrue(findings[0].url.endswith("/jmx-console/"))

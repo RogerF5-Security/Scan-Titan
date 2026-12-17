@@ -87,6 +87,8 @@ from external_recon import (
     katana_command,
     parse_katana,
     parse_projectdiscovery_httpx,
+    system_dns_servers,
+    working_resolvers,
 )
 from knowledge_manager import KnowledgeBase
 from owasp_2025 import normalize_owasp_2025
@@ -95,6 +97,7 @@ from resource_monitor import ProcessTreeSampler
 from session_manager import SessionManager
 from finding_triage import is_discarded, load_decisions
 from modules.injection_validation import InjectionValidator
+from modules.soft_not_found import SoftNotFoundOracle
 from ssh_audit import NmapSSHAuditor
 from network_audit import NmapNetworkAuditor
 from service_exposure import (
@@ -473,7 +476,7 @@ class RuntimeTelemetry:
                 "module_percent": 0.0,
             }
         )
-        self.event("TARGET", f"Started {target.display}")
+        self.event("TARGET", f"Objetivo iniciado {target.display}")
         self.write()
 
     def target_end(self, target: Target, findings: list[Finding], duration: float) -> None:
@@ -549,7 +552,7 @@ class RuntimeTelemetry:
                 "timeout_seconds": timeout,
             },
         )
-        self.event("MODULE", f"{module_name} iniciado")
+        self.event("MODULE", f"{target.display} » {module_name} iniciado")
         self.write()
 
     def heartbeat(self, module: str, detail: str, tested: int, hits: int,
@@ -631,10 +634,11 @@ class RuntimeTelemetry:
             "skipped": "omitido",
             "running": "en ejecucion",
         }
+        prefix = f"{target} » " if target else ""
         detalle = f"{reportable_count} hallazgo(s)"
         if info_count:
             detalle += f" (+{info_count} informativo(s))"
-        self.event("MODULE", f"{module} {estados.get(status, status)} con {detalle}")
+        self.event("MODULE", f"{prefix}{module} {estados.get(status, status)} con {detalle}")
         self._active_module_name = ""
         if self._active_module_by_target.get(target) == module:
             self._active_module_by_target.pop(target, None)
@@ -1101,12 +1105,15 @@ class Console:
         )
 
     @staticmethod
-    def phase(message: str) -> None:
+    def phase(message: str, target: str = "") -> None:
         if message.startswith("MODULE: "):
             # One line per module: the live bar already shows what runs and for how long.
+            # With several targets in parallel the host tells the lines apart.
             name = message.split(": ", 1)[1]
             ScanStatus.activity = name
-            emit(f"{ScanStatus.stamp()}{Fore.BLUE}{Style.BRIGHT}[>]{Style.RESET_ALL} {Fore.BLUE}modulo {name}{Style.RESET_ALL}")
+            where = f"{Fore.WHITE}{target}{Style.RESET_ALL} {Fore.LIGHTBLACK_EX}»{Style.RESET_ALL} " if target else ""
+            emit(f"{ScanStatus.stamp()}{Fore.BLUE}{Style.BRIGHT}[>]{Style.RESET_ALL} {where}"
+                 f"{Fore.BLUE}modulo {name}{Style.RESET_ALL}")
             return
         title = message.split(": ", 1)[1] if message.startswith("TARGET: ") else message
         rule = "─" * max(10, 70 - visible_len(title))
@@ -2911,6 +2918,8 @@ class ExternalTools:
         self._whatweb_official_cache: dict[str, bool] = {}
         self._zap_lock = asyncio.Lock()
         self._httpx_official_cache: dict[str, bool] = {}
+        self._recon_resolver_cache: dict[str, list[str]] = {}
+        self._system_dns_servers: list[str] | None = None
 
     def _external_report_path(self, tool: str, filename: str) -> Path:
         """Return the centralized raw-output path for an external engine."""
@@ -2966,6 +2975,10 @@ class ExternalTools:
                 found = None
             return spec["module"] if found is not None else ""
         name = spec["tool"]
+        if name == "zap":
+            # Same resolution the scan uses: PATH plus the Windows install paths.
+            # Looking only at PATH reported an installed ZAP as missing.
+            return self._resolve_zap_binary() or ""
         if name in {"katana", "httpx"}:
             return self._resolve_binary(name, spec["binary"]) or ""
         return self._resolve_binary(name, spec["binary"]) or shutil.which(spec["binary"]) or ""
@@ -3313,18 +3326,23 @@ class ExternalTools:
         stamp = datetime.now().strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:6]
         export = self._external_report_path(name, f'{name}_out_{slug}_{stamp}.jsonl')
         timeout = self.config.katana_timeout if name == 'katana' else self.config.httpx_timeout
+        resolvers = await self._recon_resolvers(ctx)
         if name == 'katana':
             # F-01: activar modo SPA cuando recon detecta un framework de página
             # única, para que Katana analice el JS con navegador headless opcional.
             spa_markers = {'react', 'angular', 'vue.js', 'vue', 'next.js', 'svelte'}
             techs = {str(t).lower() for t in ctx.recon.get('technologies', [])}
             spa_mode = bool(spa_markers & techs)
+            health = ctx.recon.get('http_availability') or {}
+            redirect = str(health.get('location') or '')
+            extra_urls = [urllib.parse.urljoin(ctx.target.url, redirect)] if redirect else []
             cmd = katana_command(
                 binary, ctx.target.url, str(export), timeout,
                 spa_mode=spa_mode, headless=getattr(self.config, 'katana_headless', False),
+                extra_urls=extra_urls, resolvers=resolvers,
             )
         else:
-            cmd = httpx_command(binary, ctx.target.url, str(export))
+            cmd = httpx_command(binary, ctx.target.url, str(export), resolvers=resolvers)
         Console.step(f'{name} iniciado -> {ctx.target.url}')
         Console.step(f'{name} comando: {self._format_command(cmd)}')
         if self.config.telemetry:
@@ -3362,6 +3380,27 @@ class ExternalTools:
             empty_reason=reason, target=ctx.target.display,
         )
         Console.ok(f'{name} finalizado: rc={returncode} duracion={duration:.1f}s rutas/hosts={parsed_count}')
+
+    async def _recon_resolvers(self, ctx: ScanContext) -> list[str]:
+        """DNS del sistema que resuelven el objetivo, para Katana y httpx.
+
+        Ambas herramientas usan DNS públicos propios; en redes que bloquean el
+        DNS externo devolvían 0 rutas ("no address found for host") aunque el
+        objetivo sí resuelve con el DNS corporativo, y Nuclei se quedaba sin
+        semillas. Se usan solo los servidores del sistema que respondan con un
+        registro A para el host; si ninguno lo hace, se deja el comportamiento
+        por defecto de la herramienta.
+        """
+        host = urllib.parse.urlsplit(ctx.target.url).hostname or ''
+        if host in self._recon_resolver_cache:
+            return self._recon_resolver_cache[host]
+        if self._system_dns_servers is None:
+            self._system_dns_servers = await asyncio.to_thread(system_dns_servers)
+        resolvers = await asyncio.to_thread(working_resolvers, host, self._system_dns_servers)
+        self._recon_resolver_cache[host] = resolvers
+        if resolvers:
+            ctx.recon['recon_resolvers'] = list(resolvers)
+        return resolvers
 
     def _resolve_binary(self, tool: str, default: str) -> str | None:
         tools_cfg = self.config.config_data.get("tools", {}) if isinstance(self.config.config_data.get("tools"), dict) else {}
@@ -3894,6 +3933,7 @@ class ExternalTools:
             except OSError as exc:
                 Console.warn(f"No se pudo leer la evidencia XML de Nmap: {clean_text(exc, 220)}")
             parsed = self._parse_nmap(ctx, xml_text, name)
+            parsed.extend(await self._verify_nmap_http_paths(ctx, xml_text, name))
             if name == "network_vulnerability_scan":
                 network_profile_complete = (
                     returncode == 0 and not timed_out and '<nmaprun' in xml_text
@@ -3936,6 +3976,101 @@ class ExternalTools:
                 target=nmap_target,
             )
             await asyncio.sleep(2.0)
+        return findings
+
+    # Scripts NSE que afirman que una RUTA HTTP es accesible. En un origen
+    # "catch-all" (toda ruta responde 200/302 igual) Nmap los da por buenos sin
+    # serlo; Scan Titan los ignoraba en silencio. Ahora cada ruta se contrasta
+    # con una ruta inexistente y con el contenido esperado antes de reportarla.
+    NMAP_HTTP_PATH_CHECKS: dict[str, dict[str, Any]] = {
+        "http-vuln-cve2010-0738": {
+            "pattern": r"(/[^\s:]*):\s*Authentication was not required",
+            "markers": ("jmx", "jboss", "mbean", "objectname"),
+            "title": "Consola JBoss {path} accesible sin autenticacion (CVE-2010-0738)",
+            "severity": "High",
+            "cwe": "CWE-306",
+            "owasp": "A07:2025 - Fallos de autenticación",
+            "cvss": "7.3 (High)",
+            "impact": ("La consola JMX/Web de JBoss permite invocar MBeans sin credenciales: "
+                       "lectura de configuracion y, segun la version, despliegue de codigo."),
+            "remediation": ("Retirar jmx-console/web-console de produccion o protegerlas con autenticacion "
+                            "en todos los metodos HTTP (no solo GET/POST) y restringirlas por red."),
+        },
+    }
+
+    def _nmap_http_scripts(self, xml_text: str) -> list[tuple[str, str, str, str]]:
+        """(script_id, salida, puerto, esquema) de los scripts de NMAP_HTTP_PATH_CHECKS."""
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError:
+            return []
+        hits: list[tuple[str, str, str, str]] = []
+        for port in root.findall(".//port"):
+            state = port.find("state")
+            if state is None or state.get("state") != "open":
+                continue
+            service = port.find("service")
+            port_id = port.get("portid", "")
+            tls = (service is not None and (service.get("tunnel") == "ssl" or service.get("name") == "https")) \
+                or port_id in {"443", "8443"}
+            for script in port.findall("script"):
+                script_id = script.get("id", "")
+                if script_id in self.NMAP_HTTP_PATH_CHECKS:
+                    hits.append((script_id, script.get("output", ""), port_id, "https" if tls else "http"))
+        return hits
+
+    async def _verify_nmap_http_paths(self, ctx: ScanContext, xml_text: str, profile: str) -> list[Finding]:
+        """Confirma o descarta con un GET de solo lectura lo que un NSE HTTP dice de una ruta."""
+        http = getattr(ctx, "http", None)
+        if http is None or not xml_text.strip():
+            return []
+        host = urllib.parse.urlsplit(ctx.target.url).hostname or ctx.target.display
+        findings: list[Finding] = []
+        oracle = SoftNotFoundOracle.for_context(ctx)
+        for script_id, output, port_id, scheme in self._nmap_http_scripts(xml_text):
+            spec = self.NMAP_HTTP_PATH_CHECKS[script_id]
+            default_port = "443" if scheme == "https" else "80"
+            netloc = host if port_id == default_port else f"{host}:{port_id}"
+            for path in dict.fromkeys(re.findall(spec["pattern"], output)):
+                url = f"{scheme}://{netloc}{path}"
+                try:
+                    result = await http.request("GET", url, allow_redirects=False)
+                except Exception:  # un error de red no confirma nada
+                    result = None
+                status = int(getattr(result, "status", 0) or 0) if result is not None else 0
+                soft = await oracle.verdict(url, result, path) if result is not None else "sin respuesta"
+                body = str(getattr(result, "text", "") or "").lower()
+                has_marker = any(marker in body for marker in spec["markers"])
+                if status == 200 and not soft and has_marker:
+                    title = spec["title"].format(path=path)
+                    findings.append(Finding(
+                        target=ctx.target.display,
+                        category="External/Nmap",
+                        severity=spec["severity"],
+                        title=f"{title} en {port_id}/tcp",
+                        url=url,
+                        endpoint=f"{port_id}/tcp",
+                        status=str(status),
+                        evidence=clean_text(
+                            f"Nmap {script_id}: {output.strip()} | Verificacion GET {url} -> HTTP {status}, "
+                            f"{getattr(result, 'body_len', 0)} bytes, contenido de consola presente y distinto "
+                            f"de una ruta inexistente", 1200),
+                        source=f"nmap:{script_id}",
+                        confidence="high",
+                        evidence_strength="Salida NSE confirmada con GET y control de ruta inexistente",
+                        false_positive_risk="Low",
+                        cwe=spec["cwe"], owasp=spec["owasp"], cvss=spec["cvss"],
+                        impact=spec["impact"], remediation=spec["remediation"],
+                        recommendation=spec["remediation"],
+                        manual_command=(f"curl.exe -k -s -o NUL -w \"%{{http_code}} %{{size_download}}\" "
+                                        f"{powershell_quote(url)}"),
+                    ))
+                    continue
+                reason = soft or (f"HTTP {status}" if status != 200 else "sin contenido de la consola")
+                ctx.recon.setdefault("nmap_discarded", []).append({
+                    "profile": profile, "script": script_id, "url": url, "status": status, "reason": reason,
+                })
+                Console.ok(f"Nmap {script_id} descartado en {path}: {reason} (falso positivo de catch-all)")
         return findings
 
     TLS_SERVICE_NAMES = {"https", "ssl", "imaps", "pop3s", "smtps", "ldaps", "ftps", "https-alt"}
@@ -4115,6 +4250,8 @@ class ExternalTools:
                     if finding.fingerprint not in seen:
                         seen.add(finding.fingerprint)
                         all_findings.append(finding)
+            elif empty_reason.startswith('Nuclei completo correctamente:'):
+                Console.ok(f"Nuclei {name}: completado sin coincidencias")
             else:
                 Console.warn(f"Nuclei {name}: {empty_reason}")
             Console.ok(f"Nuclei perfil finalizado: {name} rc={returncode} duracion={duration:.1f}s parseados={len(findings)}")
@@ -5530,7 +5667,7 @@ class ExternalTools:
             supported = False
         self._whatweb_official_cache[binary] = supported
         if not supported:
-            Console.warn("Official WhatWeb JSON flags not available; using compatibility fingerprint mode")
+            Console.warn("WhatWeb sin opciones JSON oficiales; se usa el modo de huella compatible")
         return supported
 
     def _whatweb_command(
@@ -7350,7 +7487,11 @@ class ExternalTools:
                     f"nuclei -u {powershell_quote(original_url or matched_url)} -id "
                     f"{powershell_quote(str(item.get('template-id', '')))} -dast -jsonl -duc -nc")
             findings.append(finding)
-        Console.ok(f"Nuclei parseado: {len(findings)} hallazgo(s)")
+        info_n = sum(1 for item in findings if str(item.severity).lower() in {"info", "informational"})
+        detalle = f"{len(findings) - info_n} hallazgo(s)"
+        if info_n:
+            detalle += f" (+{info_n} informativo(s))"
+        Console.ok(f"Nuclei parseado: {detalle}")
         return findings, parser_error
 
     def _load_nuclei_records(self, export_path: Path, stdout: str) -> tuple[list[dict[str, Any]], str]:
@@ -7908,8 +8049,10 @@ class ScanTitan:
                 self.telemetry.finish("no_targets")
                 return 2
             audit_id = self.config.ensure_audit_id()
-            self._apply_retention()
+            # Start the scan clock before the cleanup so every log line keeps a
+            # monotonic timestamp (the cleanup used to print 00:00:06 and then 00:00:00).
             ScanStatus.reset(len(targets))
+            self._apply_retention()
             Console.verbose = bool(self.config.verbose_startup)
             bar_task = asyncio.create_task(self._status_bar_loop(), name="scan-titan-status-bar")
             self.telemetry.start(targets, self.config)
@@ -7923,7 +8066,7 @@ class ScanTitan:
                 except (OSError, ValueError) as exc:
                     Console.warn(f"Actualizacion de versiones omitida; se usa base local: {exc}")
             resource_task = asyncio.create_task(self._resource_loop(), name="scan-titan-resource-monitor")
-            Console.ok(f"Targets loaded: {len(targets)}")
+            Console.ok(f"Objetivos cargados: {len(targets)}")
             if audit_id:
                 label = "ID maestro automatico de auditoria" if self.config.audit_id_automatic else "ID maestro de auditoria"
                 Console.ok(f"{label}: {audit_id}")
@@ -8212,9 +8355,13 @@ class ScanTitan:
             last = resp if resp is not None else last
             status = int(getattr(resp, "status", 0) or 0) if resp is not None else 0
             if resp is not None and 0 < status < 500:
+                location = ""
+                if 300 <= status < 400:
+                    headers = getattr(resp, "headers", {}) or {}
+                    location = next((str(v) for k, v in headers.items() if str(k).lower() == "location"), "")
                 return resp, {
                     "state": "observed", "url": url, "attempts": attempts,
-                    "warmed_up": attempts > 1, "status": status,
+                    "warmed_up": attempts > 1, "status": status, "location": location,
                 }
         status = int(getattr(last, "status", 0) or 0) if last is not None else None
         state = "degraded" if last is not None else "unreachable"
@@ -8387,7 +8534,7 @@ class ScanTitan:
                     ctx.recon.setdefault('policy_deferred_tests', []).append(f'{module.name}:no_http_response')
                     continue
                 if not self.config.policy.module_enabled(module.name):
-                    Console.warn(f"MODULE SKIPPED BY POLICY: {module.name}")
+                    Console.warn(f"{ctx.target.display} » modulo omitido por politica: {module.name}")
                     continue
                 try:
                     ctx.limits.max_tests_per_module = self.config.module_test_budget(module.name)
@@ -8634,11 +8781,12 @@ class ScanTitan:
         return sources
 
     async def _run_module(self, module: Any, ctx: ScanContext, timeout: int) -> list[Finding]:
-        Console.phase(f"MODULE: {module.name}")
+        where = f"{ctx.target.display} » "
+        Console.phase(f"MODULE: {module.name}", target=ctx.target.display)
         throttle = self.config.apply_module_throttle(module.name, ctx.limits)
         timeout_label = f"{max(1, int(timeout or 1))}s"
         Console.step(
-            f"Controles del modulo: pruebas<={ctx.limits.max_tests_per_module} "
+            f"{where}controles {module.name}: pruebas<={ctx.limits.max_tests_per_module} "
             f"timeout={timeout_label} ritmo={throttle['mode']} "
             f"jitter={throttle['jitter_min']}-{throttle['jitter_max']}s/"
             f"{throttle['batch_size']} peticion(es)"
@@ -8673,10 +8821,10 @@ class ScanTitan:
             detalle = f"{report_n} hallazgo(s)"
             if info_n:
                 detalle += f" (+{info_n} informativo(s))"
-            Console.ok(f"{module.name}: {detalle} en {time.monotonic() - started:.1f}s")
+            Console.ok(f"{where}{module.name}: {detalle} en {time.monotonic() - started:.1f}s")
             return findings
         except asyncio.TimeoutError:
-            Console.warn(f"{module.name}: timeout del modulo despues de {timeout}s")
+            Console.warn(f"{where}{module.name}: timeout del modulo despues de {timeout}s")
             skips = ctx.recon.setdefault("timeout_skips", [])
             if isinstance(skips, list):
                 skips.append(
@@ -8706,7 +8854,7 @@ class ScanTitan:
                                       target=ctx.target.display)
             return timeout_findings
         except Exception as exc:
-            Console.warn(f"{module.name}: {exc}")
+            Console.warn(f"{where}{module.name}: {exc}")
             ctx.recon.setdefault('module_errors', []).append({'module': module.name, 'reason': str(exc)})
             failed_findings = [
                 Finding(

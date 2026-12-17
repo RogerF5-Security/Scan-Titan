@@ -22,6 +22,10 @@ sys.path.insert(0, str(ROOT / "src" / "scan_titan"))
 
 from external_recon import (  # noqa: E402
     ExternalCommandQueue,
+    dns_query_a,
+    httpx_command,
+    katana_command,
+    working_resolvers,
     is_projectdiscovery_httpx_help,
     parse_katana,
     parse_projectdiscovery_httpx,
@@ -29,6 +33,55 @@ from external_recon import (  # noqa: E402
 )
 import Main as titan_main  # noqa: E402
 from Main import ExternalTools  # noqa: E402
+
+
+class ReconResolverTests(unittest.TestCase):
+    """Katana/httpx deben usar el DNS del sistema cuando el público está bloqueado."""
+
+    def test_dns_query_a_parses_answer_from_local_resolver(self) -> None:
+        import socket
+        import struct
+
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind(("127.0.0.1", 0))
+        port = server.getsockname()[1]
+
+        def answer() -> None:
+            data, addr = server.recvfrom(512)
+            qid = data[:2]
+            question = data[12:]
+            reply = (qid + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0) + question
+                     + b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton("192.0.2.42"))
+            server.sendto(reply, addr)
+
+        worker = threading.Thread(target=answer, daemon=True)
+        worker.start()
+        try:
+            self.assertEqual(dns_query_a("127.0.0.1", "app.example.test", 2.0, port), ["192.0.2.42"])
+        finally:
+            worker.join(2)
+            server.close()
+
+    def test_working_resolvers_keeps_only_servers_that_resolve(self) -> None:
+        answers = {"10.0.0.53": ["192.0.2.10"], "10.0.0.54": []}
+        query = lambda server, _host: answers.get(server, [])  # noqa: E731
+        self.assertEqual(working_resolvers("app.example.test", ["10.0.0.53", "10.0.0.54"], query), ["10.0.0.53"])
+        self.assertEqual(working_resolvers("192.0.2.10", ["10.0.0.53"], query), [])
+
+    def test_katana_follows_same_origin_redirect_and_uses_resolvers(self) -> None:
+        cmd = katana_command(
+            "katana", "https://app.example.test", "out.jsonl", 60,
+            extra_urls=["https://app.example.test/login/", "https://sso.other.test/login"],
+            resolvers=["10.0.0.53", "10.0.0.55"],
+        )
+        seeds = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-u"]
+        self.assertEqual(seeds, ["https://app.example.test", "https://app.example.test/login/"])
+        self.assertEqual(cmd[cmd.index("-r") + 1], "10.0.0.53,10.0.0.55")
+        self.assertIn("-dr", cmd)
+        self.assertNotIn("-r", katana_command("katana", "https://app.example.test", "o", 60))
+        httpx = httpx_command("httpx", "https://a.test", "o", ["10.0.0.53"])
+        self.assertEqual(httpx[httpx.index("-r") + 1], "10.0.0.53")
+        self.assertNotIn("-r", httpx_command("httpx", "https://a.test", "o"))
 
 
 class ReconParserTests(unittest.TestCase):
@@ -125,6 +178,7 @@ class ReconExecutionTests(unittest.IsolatedAsyncioTestCase):
                 httpx_timeout=10,
             )
             tools = ExternalTools(config)
+            tools._system_dns_servers = []  # sin consultas DNS reales en la prueba
             ctx = SimpleNamespace(
                 target=SimpleNamespace(display="app.example.test", url="https://app.example.test/"),
                 recon={"endpoints": [], "technologies": []},

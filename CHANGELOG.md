@@ -1,3 +1,12 @@
+## Unreleased — Consola con objetivo por línea (2026-12-17)
+
+- Consola: con varios objetivos en paralelo, las líneas de módulo (inicio, controles, fin, timeout y error) llevan el host del objetivo (`portal.example.com » modulo recon_surface`); antes parecían duplicadas. Los eventos del monitor también lo indican (`<host> » <modulo> iniciado/finalizado`). El reloj del escaneo arranca antes de la limpieza, así que la marca de tiempo ya no retrocede de 00:00:06 a 00:00:00. Se traducen los textos que quedaban en inglés (`Objetivos cargados`, `Objetivo iniciado`, módulo omitido por política, modo de huella de WhatWeb). Combinado con F-04: `portal.example.com » recon_surface: 3 hallazgo(s) (+2 informativo(s)) en 6.0s`.
+- Inventario de herramientas (F-13): ZAP aparecía como `skipped-missing-binary` aunque estuviera instalado, porque el inventario solo buscaba `zap.bat` en el PATH. Ahora usa la misma resolución que el escaneo (PATH y rutas de instalación de Windows).
+- Katana y httpx no resolvían el objetivo en redes que bloquean el DNS público (`no address found for host`): usan sus propios resolvedores públicos, así que el crawl devolvía 0 rutas y Nuclei y la fase DAST se quedaban solo con la raíz. Ahora Scan Titan detecta los DNS del sistema, conserva solo los que resuelven el host (consulta A propia, sin dependencias) y se los pasa con `-r`. Si ninguno responde, se mantiene el comportamiento por defecto.
+- Katana corre con `-dr` (no sigue redirecciones) y moría en el 302 de la raíz. La redirección del mismo origen que observa el sondeo inicial (por ejemplo `/login/`) se añade como segunda semilla; las de otro host se descartan.
+- Nmap: los scripts NSE HTTP que afirman que una ruta es accesible (`http-vuln-cve2010-0738`, consola JBoss sin autenticación) se ignoraban. Ahora se verifican con un GET de solo lectura contra el oráculo soft-404 y el contenido esperado: si la ruta responde como una inexistente se registra como descartada (`recon.nmap_discarded`) y la consola lo explica; si es real se reporta como High con confianza alta y comando de verificación.
+- Consola de Nuclei: `Nuclei parseado` separa reportables e informativos y un perfil que termina sin coincidencias se muestra como `[+]`, no como aviso `[!]`.
+
 ## 22.6.2 — Detección en SPAs, eficiencia y resiliencia (2026-12-16)
 
 Correcciones derivadas del benchmark contra OWASP Juice Shop (SPA Angular). Las fallas se documentan en `FALLAS_Y_CORRECCIONES_v22.6.1.txt`.

@@ -217,6 +217,36 @@ class ConsoleStatusTests(unittest.TestCase):
         self.assertNotIn("comando", buffer.getvalue())
         self.assertIn("perfil iniciado", buffer.getvalue())
 
+    def test_module_line_names_its_target_when_targets_run_in_parallel(self):
+        import contextlib
+        import io
+        import re
+
+        from Main import Console, ScanStatus
+
+        ScanStatus.reset(2)
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            Console.phase("MODULE: recon_surface", target="app.example.com")
+            Console.phase("MODULE: recon_surface", target="portal.example.com")
+        lines = re.sub(r"\x1b\[[0-9;]*m", "", buffer.getvalue()).splitlines()
+        self.assertTrue(lines[0].endswith("[>] app.example.com » modulo recon_surface"), lines[0])
+        self.assertTrue(lines[1].endswith("[>] portal.example.com » modulo recon_surface"), lines[1])
+
+    def test_monitor_module_events_name_their_target(self):
+        from Main import RuntimeTelemetry
+
+        telemetry = RuntimeTelemetry.__new__(RuntimeTelemetry)
+        events = []
+        telemetry.event = lambda level, message: events.append(message)
+        telemetry.write = lambda: None
+        telemetry.state = {"current_target": "otro.example.com"}
+        telemetry._upsert_module = lambda *args, **kwargs: None
+        telemetry._module_started_by_target = {}
+        telemetry._active_module_by_target = {}
+        telemetry.module_end("headers", [], target="app.example.com")
+        self.assertEqual(events, ["app.example.com » headers finalizado con 0 hallazgo(s)"])
+
 
 class NmapManualCommandTests(unittest.TestCase):
     def finding(self, source, evidence, title, endpoint):
@@ -529,3 +559,14 @@ class ZapBrowserDownloadTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((quarantine / "Lato-Regular(1).ttf").exists())
             for kept in (old, other, unmarked):
                 self.assertTrue(kept.exists(), kept.name)
+
+
+class ToolInventoryZapTests(unittest.TestCase):
+    def test_inventory_finds_zap_in_the_windows_install_path_like_the_scan(self):
+        tool = external_tools()
+        spec = next(item for item in tool.INTEGRATED_TOOLS if item["tool"] == "zap")
+        install = r"C:\Program Files\ZAP\Zed Attack Proxy\zap.bat"
+        with patch.object(type(tool), "_resolve_zap_binary", return_value=install), \
+                patch.object(type(tool), "_resolve_binary", return_value=None), \
+                patch("Main.shutil.which", return_value=None):
+            self.assertEqual(tool._tool_binary_source(spec), install)
