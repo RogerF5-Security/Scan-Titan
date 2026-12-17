@@ -200,6 +200,10 @@ tools:
     enabled: true
     binary: katana
     timeout_seconds: 90
+    # F-01: en SPAs (Angular/React/Vue) Katana ya analiza el JavaScript (-jc) y
+    # los archivos conocidos sin navegador. headless: true activa ademas el
+    # navegador headless (-hl) para rutas renderizadas; requiere Chrome instalado.
+    headless: false
   httpx:
     enabled: true
     binary: httpx
@@ -273,11 +277,28 @@ tools:
 active_testing:
   perform_upload_attempts: true
   allow_state_changing_api_tests: true
+  # F-03: perfil de laboratorio. off = motor generico (recomendado para medir
+  # capacidad real y para objetivos de cliente); juice-shop = anade endpoints y
+  # pruebas de OWASP Juice Shop; auto = se activa solo si se detecta ese lab.
+  lab_profile: "off"
   allow_cloud_ssrf: false
   allow_bruteforce: false
   allow_rate_limit_probes: true
   rate_limit_probe_requests: 10
   safe_upload_filename: frankenstein_probe.txt
+
+# F-07: guardia de alcance interno. Valida cada objetivo y host derivado antes
+# de lanzar cualquier motor externo (nmap, nuclei, ffuf, ZAP, katana, httpx),
+# que el guardia de engagement de Claude no puede inspeccionar por ser
+# subprocesos. Lista vacia = sin restriccion. Sintaxis de scope.txt:
+#   - host.example.com   (dominio: incluye subdominios)
+#   - .example.com       (igual, forma explicita)
+#   - 192.0.2.0/24       (CIDR)
+#   - 192.0.2.10-40      (rango de IPs)
+#   - !interno.example.com  (exclusion; siempre gana)
+scope:
+  authorized: []
+  exclude: []
 
 module_policy:
   enabled_modules: []

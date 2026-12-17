@@ -22,6 +22,12 @@ from .soft_not_found import SoftNotFoundOracle
 class PathDiscoveryModule(VulnerabilityModule):
     name = "path_discovery"
     WORDLIST_HIT_STATUSES = {200, 301, 302, 403, 500}
+    # F-05: umbral de diccionario a partir del cual se recorta en catch-all.
+    CATCH_ALL_MIN_DICT = 200
+    # P2: tope ABSOLUTO de rutas en catch-all. No puede escalar con el presupuesto
+    # (--full lleva max_tests a 50000; el 15% daba 7500 rutas inútiles). Las rutas
+    # ya vienen priorizadas (HIGH_VALUE primero), así que este tope las conserva.
+    CATCH_ALL_PATH_CAP = 150
 
     DEFAULT_PATHS = [
         "/admin",
@@ -119,6 +125,21 @@ class PathDiscoveryModule(VulnerabilityModule):
         soft_404 = await self._soft_404_baseline(ctx)
         oracle = SoftNotFoundOracle.for_context(ctx)
         filtered_soft: list[dict[str, str]] = []
+
+        # F-05: en un origen catch-all (SPA, router que responde a todo) el
+        # diccionario completo solo genera soft-404. Se recorta a las rutas de
+        # alto valor (archivos estáticos sensibles que podrían servirse aparte).
+        # Solo se activa con diccionarios grandes: con listas pequeñas el ahorro
+        # es nulo y conviene probarlas enteras.
+        if len(raw_paths) >= self.CATCH_ALL_MIN_DICT and await oracle.is_catch_all(ctx.target.url):
+            catch_all_cap = min(len(paths), self.CATCH_ALL_PATH_CAP)
+            ctx.recon["catch_all_origin"] = sorted(
+                set(ctx.recon.get("catch_all_origin", []) + [self.name])
+            )
+            ctx.recon.setdefault("efficiency_notes", []).append(
+                f"{self.name}: origen catch-all, diccionario recortado de {len(paths)} a {catch_all_cap} rutas"
+            )
+            paths = paths[:catch_all_cap]
 
         async def probe(path: str) -> None:
             nonlocal tested

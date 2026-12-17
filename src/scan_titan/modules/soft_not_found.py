@@ -82,6 +82,7 @@ class SoftNotFoundOracle:
         self.http = http
         self._cache: dict[tuple[str, str, str], list[tuple[Any, str]]] = {}
         self._locks: dict[tuple[str, str, str], asyncio.Lock] = {}
+        self._catch_all: dict[tuple[str, str, str], bool] = {}
         self.probes = 0
 
     @classmethod
@@ -128,6 +129,43 @@ class SoftNotFoundOracle:
                 self._cache.pop(next(iter(self._cache)))
             self._cache[key] = results
             return results
+
+    async def is_catch_all(self, url: str) -> bool:
+        """True when the origin answers unknown paths as if they existed (F-05/F-06).
+
+        Dos rutas aleatorias hermanas que vuelven con el mismo estado 2xx/3xx y
+        cuerpos mutuamente indistinguibles significan que recorrer un diccionario
+        solo puede producir soft-404: el que llama debe recortar la fuerza bruta.
+        El veredicto se cachea por (origen, directorio, extensión).
+        """
+        key = _split(url)
+        if key in self._catch_all:
+            return self._catch_all[key]
+        origin, parent, ext = key
+        request = getattr(self.http, "request", None)
+        verdict = False
+        if request is not None:
+            suffix = "/" if ext == "/" else ext
+            probes: list[tuple[Any, str]] = []
+            for _ in range(2):
+                token = f"st404{secrets.token_hex(6)}"
+                probe_url = f"{origin}{parent}{token}{suffix}"
+                self.probes += 1
+                try:
+                    result = await request("GET", probe_url, allow_redirects=False)
+                except Exception:  # un error de red no debe declarar catch-all
+                    result = None
+                probes.append((result, token))
+            (res_a, tok_a), (res_b, tok_b) = probes
+            if res_a is not None and res_b is not None:
+                status = getattr(res_a, "status", None)
+                same_status = status == getattr(res_b, "status", None)
+                claims_success = 200 <= int(status or 0) < 400
+                if same_status and claims_success:
+                    # Se comparan las dos basuras entre sí (una como baseline).
+                    verdict = bool(self.compare(res_a, res_b, tok_a, tok_b))
+        self._catch_all[key] = verdict
+        return verdict
 
     async def verdict(self, url: str, result: Any, request_path: str | None = None) -> str:
         """Return why ``result`` is indistinguishable from a non-existent route ('' = distinct)."""

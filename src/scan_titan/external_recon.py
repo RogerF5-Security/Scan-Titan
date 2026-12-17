@@ -149,12 +149,39 @@ def is_projectdiscovery_httpx_help(output: str) -> bool:
     return "-tech-detect" in lower and "-status-code" in lower and "-json" in lower
 
 
-def katana_command(binary: str, url: str, output: str, timeout: int) -> list[str]:
+def katana_command(
+    binary: str,
+    url: str,
+    output: str,
+    timeout: int,
+    *,
+    spa_mode: bool = False,
+    headless: bool = False,
+    depth: int | None = None,
+) -> list[str]:
+    """Build the Katana crawl command.
+
+    F-01: una SPA (Angular/React/Vue) no expone enlaces en el HTML inicial, así
+    que el crawler por defecto solo veía 1 ruta. Ahora SIEMPRE se analiza el
+    JavaScript (`-jc`) y los archivos conocidos (`-kf all`: robots, sitemap),
+    lo que no requiere navegador y recupera endpoints /rest y /api embebidos en
+    los bundles. En modo SPA se aumenta la profundidad y se extraen peticiones
+    XHR y formularios; el navegador headless (`-hl`) queda opcional porque exige
+    un Chrome instalado y, si falta, Katana fallaría por completo.
+    """
     parsed = urllib.parse.urlsplit(url)
     scope = r"^" + re.escape(f"{parsed.scheme}://{parsed.netloc}") + r"(?:/|$)"
+    crawl_depth = depth if depth is not None else (3 if spa_mode else 2)
+    extra: list[str] = []
+    if spa_mode:
+        # -xhr: captura endpoints de peticiones XHR/fetch; -aff: rellena formularios.
+        extra += ["-xhr", "-aff"]
+        if headless:
+            extra += ["-hl"]
     return [
-        binary, "-u", url, "-d", "2", "-ct", f"{max(1, timeout // 60)}m",
+        binary, "-u", url, "-d", str(crawl_depth), "-ct", f"{max(1, timeout // 60)}m",
         "-c", "1", "-p", "1", "-rl", "2", "-timeout", "8",
+        "-jc", "-kf", "all", *extra,
         "-cs", scope, "-dr", "-or", "-ob", "-jsonl", "-silent", "-o", output,
     ]
 

@@ -73,6 +73,40 @@ class SoftNotFoundTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/.git/config", filtered)
         self.assertIn("/admin", filtered)
 
+    async def test_catch_all_origin_is_detected(self) -> None:
+        # F-05/F-06: dos rutas aleatorias con la misma shell -> catch-all.
+        def handler(url):
+            return response(url, 200, SPA_SHELL.format(path=path_of(url)))
+
+        ctx = context(handler)
+        oracle = SoftNotFoundOracle.for_context(ctx)
+        self.assertTrue(await oracle.is_catch_all(ctx.target.url))
+
+    async def test_real_404_origin_is_not_catch_all(self) -> None:
+        def handler(url):
+            return response(url, 404, "<html><title>Not found</title></html>")
+
+        ctx = context(handler)
+        oracle = SoftNotFoundOracle.for_context(ctx)
+        self.assertFalse(await oracle.is_catch_all(ctx.target.url))
+
+    async def test_catch_all_trims_large_dictionary(self) -> None:
+        # F-05: con diccionario grande y catch-all, se recorta y se anota.
+        probed: list[str] = []
+
+        def handler(url):
+            path = path_of(url)
+            if not path.startswith("/st404"):
+                probed.append(path)
+            return response(url, 200, SPA_SHELL.format(path=path))
+
+        big_wordlist = [f"/ruta-inexistente-{i:05d}" for i in range(600)]
+        ctx = context(handler, big_wordlist)
+        await PathDiscoveryModule().run(ctx)
+        self.assertIn("path_discovery", ctx.recon.get("catch_all_origin", []))
+        # Se probaron muchas menos rutas que el diccionario completo.
+        self.assertLess(len(set(probed)), 200)
+
     async def test_extension_specific_waf_403_is_not_a_route_nor_a_bypass(self) -> None:
         def handler(url):
             path = path_of(url)

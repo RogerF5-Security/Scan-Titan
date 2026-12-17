@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import urllib.parse
 
 from .common import Finding, ScanContext, VulnerabilityModule, clean_text, url_with_params
@@ -170,6 +171,152 @@ class SqliModule(VulnerabilityModule):
                 ]
             )
         findings.extend(await self._boolean_differential(ctx, candidates, len(probe_specs), len(findings)))
+        # F-02: inyección en cuerpos POST/JSON (logins, APIs REST). El flujo GET de
+        # arriba nunca prueba el caso más común de Juice Shop y de muchas apps reales:
+        # POST /rest/user/login con cuerpo {"email": "' OR 1=1--"}. Se reutiliza el
+        # mismo oráculo de error diferencial y se limita por presupuesto y política.
+        findings.extend(await self._body_error_probes(ctx, len(findings)))
+        return findings
+
+    # Campos típicos de autenticación y el valor de control por campo. Los valores
+    # de control son ficticios (RFC 2606 .example) y no inician sesión en nada.
+    LOGIN_BODY_FIELDS = {
+        "email": "scan_titan@control.example",
+        "username": "scan_titan_control",
+        "user": "scan_titan_control",
+        "login": "scan_titan_control",
+        "name": "scan_titan_control",
+        "password": "ScanTitanControl1",
+        "pass": "ScanTitanControl1",
+    }
+    LOGIN_PATH_HINTS = ("login", "signin", "sign-in", "authenticate", "session", "auth")
+    BODY_ERROR_PAYLOADS = ["'", "\"", "' OR '1'='1'--", "')--"]
+    MAX_BODY_TARGETS = 12
+    MAX_BODY_PROBES = 80
+
+    def _body_candidates(self, ctx: ScanContext) -> list[tuple[str, str, dict[str, str], list[str]]]:
+        """Reúne destinos POST/JSON: endpoints POST de recon y formularios de login.
+
+        Devuelve (url, método, cuerpo_base, campos_a_probar). El cuerpo base lleva
+        valores de control en todos los campos; cada prueba sustituye uno solo.
+        """
+        out: list[tuple[str, str, dict[str, str], list[str]]] = []
+        seen: set[tuple[str, tuple[str, ...]]] = set()
+
+        def add(url: str, method: str, fields: list[str]) -> None:
+            fields = [f for f in dict.fromkeys(fields) if f]
+            if not url or not fields:
+                return
+            key = (url, tuple(sorted(fields)))
+            if key in seen:
+                return
+            seen.add(key)
+            base = {f: self.LOGIN_BODY_FIELDS.get(f, "scan_titan_control") for f in fields}
+            out.append((url, method, base, fields))
+
+        for item in ctx.recon.get("endpoints", [])[:150]:
+            if not isinstance(item, dict):
+                continue
+            url = item.get("url")
+            if not url:
+                continue
+            method = str(item.get("method", "") or "").upper()
+            path = urllib.parse.urlparse(str(url)).path.lower()
+            is_login = any(hint in path for hint in self.LOGIN_PATH_HINTS)
+            if method not in {"POST", "PUT", "PATCH"} and not is_login:
+                continue
+            params = [str(p) for p in (item.get("params") or []) if p]
+            fields = params or (["email", "password"] if is_login else [])
+            add(str(url), method if method in {"POST", "PUT", "PATCH"} else "POST", fields)
+            if len(out) >= self.MAX_BODY_TARGETS:
+                return out
+
+        for action in ctx.recon.get("login_forms", [])[:20]:
+            add(str(action), "POST", ["email", "username", "password"])
+            if len(out) >= self.MAX_BODY_TARGETS:
+                break
+        return out[: self.MAX_BODY_TARGETS]
+
+    async def _body_error_probes(self, ctx: ScanContext, found_offset: int) -> list[Finding]:
+        # Gated por política: enviar cuerpos POST toca endpoints que cambian estado.
+        if not getattr(ctx.policy, "api_json_body_tests", False):
+            return []
+        candidates = self._body_candidates(ctx)
+        if not candidates:
+            return []
+        findings: list[Finding] = []
+        tested = 0
+        timeout = min(ctx.limits.timeout, 8)
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        reported_urls: set[str] = set()
+        for url, method, base_body, fields in candidates:
+            if url in reported_urls:
+                continue  # un endpoint puede llegar como endpoint y como login_form
+            baseline = await ctx.http.request(
+                method, url, data=json.dumps(base_body), headers=headers, timeout=timeout
+            )
+            baseline_body = str(getattr(baseline, "text", "") or "")
+            baseline_has_error = bool(DB_ERRORS.search(baseline_body))
+            for field in fields:
+                hit_found = False
+                for payload in self.BODY_ERROR_PAYLOADS:
+                    if tested >= self.MAX_BODY_PROBES:
+                        return findings
+                    tested += 1
+                    ctx.heartbeat(self.name, f"body {field}={payload[:20]}", found_offset + len(findings), len(findings))
+                    body = dict(base_body)
+                    body[field] = payload
+                    result = await ctx.http.request(
+                        method, url, data=json.dumps(body), headers=headers, timeout=timeout
+                    )
+                    if not result:
+                        continue
+                    match = DB_ERRORS.search(str(result.text or "").replace(payload, ""))
+                    if not match or baseline_has_error:
+                        continue
+                    hit = match.group()
+                    findings.append(
+                        Finding(
+                            target=ctx.target.display,
+                            category="SQLi",
+                            severity="Critical",
+                            title=f"SQL Injection error-based (cuerpo JSON): {field}",
+                            url=url,
+                            endpoint=urllib.parse.urlparse(url).path or "/",
+                            param=field,
+                            method=method,
+                            payload=f'{{"{field}": {json.dumps(payload)}}}',
+                            status=str(result.status),
+                            size=f"{result.body_len}b",
+                            elapsed=f"{result.elapsed:.2f}s",
+                            evidence=clean_text(
+                                f"Firma de error de base de datos solo tras el payload en el "
+                                f"campo '{field}' del cuerpo {method} JSON: {hit}",
+                                300,
+                            ),
+                            source=self.name,
+                            confidence="high",
+                            evidence_strength="strong",
+                            false_positive_risk="low",
+                            # Metadatos para que InjectionValidator reproduzca el
+                            # cuerpo JSON (la revalidación por GET no aplica aquí).
+                            validation={
+                                "body_replay": {
+                                    "url": url,
+                                    "method": method,
+                                    "base_body": base_body,
+                                    "field": field,
+                                    "payload": payload,
+                                    "content_type": "application/json",
+                                }
+                            },
+                        )
+                    )
+                    hit_found = True
+                    break
+                if hit_found:
+                    reported_urls.add(url)
+                    break  # un hallazgo por endpoint basta
         return findings
 
     async def _boolean_differential(

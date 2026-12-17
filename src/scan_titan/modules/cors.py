@@ -72,4 +72,22 @@ class CorsModule(VulnerabilityModule):
                         source=self.name, confidence="high", cwe="CWE-942",
                     ))
                     break
+                if acao == "*":
+                    # F-08: wildcard sin credenciales. Impacto bajo (el navegador solo
+                    # permite leer respuestas no autenticadas), pero debe reportarse.
+                    # En la landing HTML es ruido habitual -> Info; en una API -> Low.
+                    is_api_url = url != ctx.target.url
+                    findings.append(Finding(
+                        target=ctx.target.display, category="CORS",
+                        severity="Low" if is_api_url else "Info",
+                        title="CORS comodin (Access-Control-Allow-Origin: *)", url=url,
+                        endpoint=urllib.parse.urlsplit(url).path or "/",
+                        evidence=f"Access-Control-Allow-Origin=* (sin credenciales) | HTTP {result.status}",
+                        source=self.name, confidence="high",
+                        evidence_strength="strong", false_positive_risk="low", cwe="CWE-942",
+                        impact=("Cualquier origen puede leer por script las respuestas no "
+                                "autenticadas de este recurso. Restrinja el origen permitido a "
+                                "una allowlist en lugar de usar '*'."),
+                    ))
+                    break
         return findings

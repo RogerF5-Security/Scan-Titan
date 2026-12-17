@@ -1346,6 +1346,10 @@ class ScanPolicy:
     api_graphql: bool = True
     api_sourcemaps: bool = True
     api_json_body_tests: bool = False
+    # F-03: perfil de laboratorio. "" (por defecto) = motor genérico sin huellas
+    # específicas de un lab; "juice-shop" añade endpoints y pruebas de Juice Shop;
+    # "auto" las activa solo si el reconocimiento identifica ese lab.
+    lab_profile: str = ""
     enable_browser: bool = False
     browser_max_pages: int = 12
     browser_timeout_seconds: int = 20
