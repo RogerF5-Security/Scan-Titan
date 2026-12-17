@@ -2,6 +2,15 @@
 
 Este archivo registra los cambios funcionales verificables de cada versión, de la más reciente a la más antigua. El historial empieza en `22.0.0`.
 
+## [Sin publicar]
+
+### Módulos que agotan su tiempo conservan lo encontrado (2026-12-17)
+
+- Motor: cuando un módulo llegaba a su timeout, `asyncio.wait_for` lo cancelaba y se descartaban todos los hallazgos que ya había acumulado. En los objetivos lentos o con límite de peticiones, `injection`, `authorization` y `path_discovery` agotaban su tiempo a diario y su trabajo se perdía entero. Ahora cada módulo recibe un plazo blando (el timeout menos un margen del 10 %, entre 1 y 120 s). Al alcanzarlo, `ScanContext.should_stop()` devuelve verdadero, el módulo deja de lanzar pruebas y entrega lo encontrado. El timeout duro sigue como red de seguridad.
+- Cobertura: un módulo cortado por plazo queda en `timeout_skips` con el motivo `module_budget_reached` y el número de resultados parciales. No cuenta como fuente completada, así que sus hallazgos históricos no se dan por corregidos. La consola lo indica (`tiempo del modulo agotado (900s); cobertura parcial, se conservan N resultado(s)`).
+- `injection` y `authorization`: sus bucles consultan `should_stop()`; antes no lo hacían y solo los detenía la cancelación.
+- `path_discovery`: la comprobación de listados de directorio (`/static/`, `/uploads/`, `/backup/`…, unas 40 peticiones) se ejecutaba al final, después del barrido del diccionario, y no llegaba a correr cuando el módulo agotaba su tiempo. Ahora va primero, y los directorios con listado se pasan como semilla a ZAP. Caso real: un listado activo en `/static/` había dejado de reportarse.
+
 ## [22.6.2] - 2026-12-17
 
 Incluye todo lo publicado en `main` después de 22.6.1.

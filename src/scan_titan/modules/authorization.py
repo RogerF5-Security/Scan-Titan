@@ -40,6 +40,8 @@ class AuthorizationModule(VulnerabilityModule):
     async def _sensitive_routes(self, ctx: ScanContext) -> list[Finding]:
         findings = []
         for idx, path in enumerate(self.SENSITIVE_ENDPOINTS, start=1):
+            if ctx.should_stop():
+                return findings
             ctx.heartbeat(self.name, f"sensitive {path}", idx, len(findings))
             url = urllib.parse.urljoin(ctx.target.url, path)
             result = await ctx.http.request("GET", url, allow_redirects=False)
@@ -74,6 +76,8 @@ class AuthorizationModule(VulnerabilityModule):
         )[:40]
         tested = 0
         for path in endpoints:
+            if ctx.should_stop():
+                return findings
             url = urllib.parse.urljoin(ctx.target.url, path or "/")
             baseline = await ctx.http.request("GET", url, allow_redirects=False)
             if not baseline or baseline.status not in {401, 403, 404}:
@@ -84,6 +88,8 @@ class AuthorizationModule(VulnerabilityModule):
                 *self.BYPASS_HEADERS,
             ]
             for headers in dynamic_headers:
+                if ctx.should_stop():
+                    return findings
                 tested += 1
                 header_name = next(iter(headers.keys()))
                 ctx.heartbeat(self.name, f"header-bypass {header_name}", tested, len(findings))
@@ -118,6 +124,8 @@ class AuthorizationModule(VulnerabilityModule):
         findings = []
         tested = 0
         for url, params in candidates[:40]:
+            if ctx.should_stop():
+                return findings
             baseline = await ctx.http.request("GET", url)
             if not baseline:
                 continue
@@ -125,6 +133,8 @@ class AuthorizationModule(VulnerabilityModule):
             for param in params[:8]:
                 tests = self._payloads_for_param(param, parsed_params.get(param))
                 for payload in tests:
+                    if ctx.should_stop():
+                        return findings
                     tested += 1
                     ctx.heartbeat(self.name, f"{param}={payload}", tested, len(findings))
                     result = await ctx.http.request("GET", url, params={param: payload})
@@ -178,6 +188,8 @@ class AuthorizationModule(VulnerabilityModule):
             if isinstance(item, dict) and item.get("url")
         ]))[:60]
         for idx, path in enumerate(candidates, start=1):
+            if ctx.should_stop():
+                return findings
             url = urllib.parse.urljoin(ctx.target.url, path or "/")
             ctx.heartbeat(self.name, f"auth-matrix {path}", idx, len(findings))
             anonymous = await ctx.http.request("GET", url, allow_redirects=False)
