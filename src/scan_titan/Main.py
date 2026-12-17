@@ -8780,6 +8780,11 @@ class ScanTitan:
         sources.update(tool for tool, done in tools.items() if done)
         return sources
 
+    @staticmethod
+    def _module_grace_seconds(timeout: int) -> float:
+        """Margen antes del timeout duro para que el modulo cierre y entregue resultados."""
+        return float(min(120.0, max(1.0, timeout * 0.1))) if timeout > 2 else 0.0
+
     async def _run_module(self, module: Any, ctx: ScanContext, timeout: int) -> list[Finding]:
         where = f"{ctx.target.display} » "
         Console.phase(f"MODULE: {module.name}", target=ctx.target.display)
@@ -8800,20 +8805,43 @@ class ScanTitan:
                 self.telemetry.module_end(module.name, [], "skipped", "Finalizacion controlada solicitada",
                                           target=ctx.target.display)
                 return []
-            findings = await asyncio.wait_for(
-                module.run(ctx),
-                timeout=max(1, int(timeout or 1)),
-            )
+            hard_timeout = max(1, int(timeout or 1))
+            # Plazo blando: el modulo deja de lanzar pruebas antes del timeout
+            # duro y devuelve lo encontrado. Sin el, la cancelacion de wait_for
+            # descartaba todos los hallazgos parciales del modulo.
+            ctx.deadline = time.monotonic() + max(1.0, hard_timeout - self._module_grace_seconds(hard_timeout))
+            try:
+                findings = await asyncio.wait_for(module.run(ctx), timeout=hard_timeout)
+                budget_hit = ctx.budget_exhausted()
+            finally:
+                ctx.deadline = 0.0
+            if budget_hit and not self.config.runtime_control.finish_requested:
+                skips = ctx.recon.setdefault("timeout_skips", [])
+                if isinstance(skips, list):
+                    skips.append({"module": module.name, "reason": "module_budget_reached",
+                                  "timeout_seconds": hard_timeout,
+                                  "partial_findings": len(findings or [])})
+                Console.warn(
+                    f"{where}{module.name}: tiempo del modulo agotado ({hard_timeout}s); "
+                    f"cobertura parcial, se conservan {len(findings or [])} resultado(s)"
+                )
             if not hasattr(ctx, 'injection_validator'):
                 ctx.injection_validator = InjectionValidator()
             await ctx.injection_validator.validate_all(ctx, findings)
             self._emit_new_findings(findings)
             status = "skipped" if self.config.runtime_control.finish_requested else "finished"
+            if status == "finished" and budget_hit:
+                # Cobertura parcial: el modulo no cuenta como fuente completada,
+                # asi sus hallazgos historicos no se dan por corregidos.
+                status = "timeout"
             if status == "finished":
                 completed = ctx.recon.setdefault("completed_modules", [])
                 if isinstance(completed, list) and module.name not in completed:
                     completed.append(module.name)
-            self.telemetry.module_end(module.name, findings, status, target=ctx.target.display)
+            self.telemetry.module_end(
+                module.name, findings, status,
+                "Tiempo del modulo agotado: resultados parciales conservados" if status == "timeout" else "",
+                target=ctx.target.display)
             # F-04: contar reportables (severidad > Info) aparte de informativos,
             # para que la linea por modulo cuadre con el resumen global.
             info_n = sum(1 for f in findings if normalize_severity(getattr(f, "severity", "Info")) == "Info")

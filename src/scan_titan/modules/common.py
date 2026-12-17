@@ -1402,12 +1402,21 @@ class ScanContext:
     heartbeat: Callable[[str, str, int, int], None]
     policy: ScanPolicy = field(default_factory=ScanPolicy)
     sessions: Any = None
+    # Plazo blando del modulo en curso (time.monotonic). Al alcanzarlo, los
+    # bucles que consultan should_stop() terminan y el modulo devuelve los
+    # hallazgos ya obtenidos, en vez de perderlos por la cancelacion del
+    # timeout duro. 0 = sin plazo.
+    deadline: float = 0.0
+
+    def budget_exhausted(self) -> bool:
+        return bool(self.deadline) and time.monotonic() >= self.deadline
 
     def should_stop(self) -> bool:
         control = self.limits.runtime_control
         return bool(
             getattr(self.http, "circuit_open", False)
             or (control and control.finish_requested)
+            or self.budget_exhausted()
         )
 
 

@@ -98,7 +98,7 @@ class InjectionModule(VulnerabilityModule):
                 baseline = await ctx.http.request("GET", url, params={param: "scan_titan_control"})
                 baseline_body = str(getattr(baseline, "text", "") or "").lower()
                 for payload in payloads:
-                    if tested >= ctx.limits.max_tests_per_module:
+                    if tested >= ctx.limits.max_tests_per_module or ctx.should_stop():
                         return findings
                     tested += 1
                     ctx.heartbeat("sqli", f"{param}={payload[:20]}", tested, len(findings))
@@ -133,7 +133,7 @@ class InjectionModule(VulnerabilityModule):
                 baseline = await ctx.http.request("GET", url, params={param: "scan_titan_control"})
                 baseline_body = str(getattr(baseline, "text", "") or "").lower()
                 for payload in self.LDAP_PAYLOADS:
-                    if tested >= ctx.limits.max_tests_per_module:
+                    if tested >= ctx.limits.max_tests_per_module or ctx.should_stop():
                         return findings
                     tested += 1
                     ctx.heartbeat("ldap_injection", f"{param}={payload}", tested, len(findings))
@@ -167,7 +167,7 @@ class InjectionModule(VulnerabilityModule):
                     continue
                 baseline = await ctx.http.request("GET", url, params={param: "scan_titan_control"})
                 for probe_index, (payload, expected, engine) in enumerate(self._command_probes(url, param)):
-                    if tested >= ctx.limits.max_tests_per_module:
+                    if tested >= ctx.limits.max_tests_per_module or ctx.should_stop():
                         return findings
                     tested += 1
                     ctx.heartbeat("command_injection", f"{param}={payload}", tested, len(findings))
@@ -215,7 +215,7 @@ class InjectionModule(VulnerabilityModule):
                 baseline = await ctx.http.request("GET", url, params={param: "scan_titan_control"})
                 baseline_body = str(getattr(baseline, "text", "") or "")
                 for payload, marker in payloads:
-                    if tested >= ctx.limits.max_tests_per_module:
+                    if tested >= ctx.limits.max_tests_per_module or ctx.should_stop():
                         return findings
                     tested += 1
                     ctx.heartbeat("path_traversal", f"{param}={payload[:22]}", tested, len(findings))
@@ -245,7 +245,7 @@ class InjectionModule(VulnerabilityModule):
                     continue
                 baseline = await ctx.http.request("GET", url, params={param: "scan_titan_control"})
                 for payload, expected, engine in self._ssti_probes(url, param):
-                    if tested >= ctx.limits.max_tests_per_module:
+                    if tested >= ctx.limits.max_tests_per_module or ctx.should_stop():
                         return findings
                     tested += 1
                     ctx.heartbeat("ssti", f"{param}={payload}", tested, len(findings))

@@ -141,6 +141,13 @@ class PathDiscoveryModule(VulnerabilityModule):
             )
             paths = paths[:catch_all_cap]
 
+        # Los listados de directorio (~40 peticiones) van antes del barrido del
+        # diccionario: si el modulo agota su tiempo, esta comprobacion barata y de
+        # alto valor ya esta hecha y sus directorios sirven de semilla a ZAP.
+        listings = await self._directory_listings(ctx, oracle)
+        findings.extend(listings)
+        discovered.extend(f"{item.endpoint} (200)" for item in listings if getattr(item, "endpoint", ""))
+
         async def probe(path: str) -> None:
             nonlocal tested
             url = urllib.parse.urljoin(ctx.target.url, path)
@@ -226,7 +233,6 @@ class PathDiscoveryModule(VulnerabilityModule):
         ctx.recon["wordlist_path_hits"] = list(
             ctx.recon.get("wordlist_path_hits", []) + sorted(wordlist_hits, key=lambda item: (item["status"], item["path"]))
         )
-        findings.extend(await self._directory_listings(ctx, oracle))
         ctx.recon["soft404_filtered_paths"] = list(ctx.recon.get("soft404_filtered_paths", []) + filtered_soft)[:400]
         ctx.recon["discovered_paths"] = sorted(set(ctx.recon.get("discovered_paths", []) + discovered))[:500]
         ctx.recon["login_forms"] = sorted(set(ctx.recon.get("login_forms", []) + login_forms))[:50]
