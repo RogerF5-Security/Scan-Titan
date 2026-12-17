@@ -1,6 +1,6 @@
 SCAN TITAN 22.6.1 - FALLAS DETECTADAS Y CORRECCIONES PROPUESTAS
 ================================================================
-Repositorio de trabajo : C:\Users\R0G3R\Documents\Tools\Scan-Titan (main = origin/main, commit 9504491)
+Repositorio de trabajo : Scan-Titan (main = origin/main, commit 9504491)
 Prueba de referencia   : OWASP Juice Shop 20.5.0 - https://juice-shop.herokuapp.com/ (instancia pública compartida)
 Fecha                  : 2026-12-15
 Ejecución              : python main.py (perfil por defecto, zero-touch), solo ese objetivo en targets\targets.txt

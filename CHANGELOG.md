@@ -1,4 +1,12 @@
-## Unreleased — Consola con objetivo por línea (2026-12-17)
+# Changelog de Scan Titan
+
+Este archivo registra los cambios funcionales verificables de cada versión, de la más reciente a la más antigua. El historial empieza en `22.0.0`.
+
+## [22.6.2] - 2026-12-17
+
+Incluye todo lo publicado en `main` después de 22.6.1.
+
+### Crawler con DNS del sistema, verificación de NSE HTTP y consola por objetivo (2026-12-17)
 
 - Consola: con varios objetivos en paralelo, las líneas de módulo (inicio, controles, fin, timeout y error) llevan el host del objetivo (`portal.example.com » modulo recon_surface`); antes parecían duplicadas. Los eventos del monitor también lo indican (`<host> » <modulo> iniciado/finalizado`). El reloj del escaneo arranca antes de la limpieza, así que la marca de tiempo ya no retrocede de 00:00:06 a 00:00:00. Se traducen los textos que quedaban en inglés (`Objetivos cargados`, `Objetivo iniciado`, módulo omitido por política, modo de huella de WhatWeb). Combinado con F-04: `portal.example.com » recon_surface: 3 hallazgo(s) (+2 informativo(s)) en 6.0s`.
 - Inventario de herramientas (F-13): ZAP aparecía como `skipped-missing-binary` aunque estuviera instalado, porque el inventario solo buscaba `zap.bat` en el PATH. Ahora usa la misma resolución que el escaneo (PATH y rutas de instalación de Windows).
@@ -7,9 +15,9 @@
 - Nmap: los scripts NSE HTTP que afirman que una ruta es accesible (`http-vuln-cve2010-0738`, consola JBoss sin autenticación) se ignoraban. Ahora se verifican con un GET de solo lectura contra el oráculo soft-404 y el contenido esperado: si la ruta responde como una inexistente se registra como descartada (`recon.nmap_discarded`) y la consola lo explica; si es real se reporta como High con confianza alta y comando de verificación.
 - Consola de Nuclei: `Nuclei parseado` separa reportables e informativos y un perfil que termina sin coincidencias se muestra como `[+]`, no como aviso `[!]`.
 
-## 22.6.2 — Detección en SPAs, eficiencia y resiliencia (2026-12-16)
+### Detección en SPAs, eficiencia y resiliencia (2026-12-16)
 
-Correcciones derivadas del benchmark contra OWASP Juice Shop (SPA Angular). Las fallas se documentan en `FALLAS_Y_CORRECCIONES_v22.6.1.txt`.
+Correcciones derivadas del benchmark contra OWASP Juice Shop (SPA Angular). Las fallas se documentan en [`docs/benchmarks/juice-shop-v22.6.1.txt`](docs/benchmarks/juice-shop-v22.6.1.txt).
 
 - **F-01 · Crawler ciego ante SPAs:** Katana ahora analiza siempre el JavaScript (`-jc`) y los archivos conocidos (`-kf all`), sin navegador, recuperando los endpoints `/rest` y `/api` embebidos en los bundles. En SPAs detectadas (React/Angular/Vue/Next) se aumenta la profundidad a 3 y se extraen peticiones XHR y formularios (`-xhr`, `-aff`); el navegador headless (`-hl`) es opcional vía `tools.katana.headless` porque requiere Chrome instalado.
 - **F-02 · SQLi solo en GET:** el módulo `sqli` prueba inyección por error diferencial en cuerpos POST/JSON (logins y APIs REST), el caso más común en apps reales (`POST /rest/user/login` con `{"email": "' OR 1=1--"}`). Gated por `active_testing.*.json_body_tests`.
@@ -36,7 +44,7 @@ Auditoría de herramientas, rendimiento y alcance (mandato de 5 puntos, validada
 - **F-18 · Módulos de inyección activa sin techo en --full (P2):** `--full` vaciaba todos los presupuestos por módulo y asignaba `max_tests_per_module` (50000) a cada uno. Como `injection` (LDAP/comando/SSTI) y `waf_resilience` son secuenciales con jitter (0.35-1.0 s/petición), eso implicaba horas (el timeout los cortaba a ~15 y ~10 min dando 0 hallazgos). Nuevo techo absoluto por módulo (`FULL_MODULE_BUDGET_CEILINGS`) aplicado incluso en `--full`: `injection`=600, `waf_resilience`=500, suficiente para cubrir los parámetros reales. No afecta a `sqli`/`xss` (motores primarios).
 - **F-17 · Alcance desde scope.txt y separación de mantenimiento (P3):** el guardia interno (F-07) ahora **auto-carga `scope.txt`** del directorio del proyecto o de trabajo (nunca de carpetas padre, para no heredar el alcance de otro engagement), normalizando URLs/puertos a host y conservando CIDR/rangos; registra el origen del alcance al iniciar. Se documenta y mantiene la **exención del mantenimiento** (actualización de plantillas Nuclei y dependencias no pasan por el gate de host, por no ir dirigidas a un objetivo del engagement). `scope.txt` (QUÉ se permite atacar) es independiente de `targets.txt` (QUÉ escanear).
 
-## Unreleased — Motores externos sin cortes prematuros (2026-11-30)
+### Motores externos sin cortes prematuros (2026-11-30)
 
 - ZAP: el escaneo dejaba fuentes (`Lato-Regular(n).ttf`), favicons y otros binarios del objetivo en la carpeta Descargas del usuario. La regla DOM XSS (40026) abre cada URL en Firefox headless con el payload en el fragmento (`?name=abc#<img src="random.gif" onerror=alert(...)>`) y Firefox guarda lo que no puede renderizar. Ahora el escaneo activo excluye fuentes, iconos, imágenes, multimedia, documentos y binarios del origen del objetivo (`zap.exclude_static_assets: true`). En ZAP compartido solo se retira esa exclusión al terminar. Como respaldo, al terminar ZAP se mueven a `external reports/zap_browser_downloads_<objetivo>_<fecha>/` los archivos nuevos de Descargas creados durante el escaneo cuyo Zone.Identifier apunta al host del objetivo. Nunca se borran ni se tocan otras descargas; la retención elimina esa carpeta al día siguiente.
 
@@ -57,7 +65,7 @@ Auditoría de herramientas, rendimiento y alcance (mandato de 5 puntos, validada
 - LDAP: el perfil base de Nmap ejecuta `ldap-rootdse` (seguro, sin credenciales) en los puertos LDAP. Un RootDSE respondido genera «LDAP acepta consultas anonimas (RootDSE sin credenciales)» (Low, con contextos de nombres, SASL obsoletos y el comando `ldap-search` para medir la lectura del directorio) y, si la lista de extensiones no incluye StartTLS (1.3.6.1.4.1.1466.20037) en un puerto sin TLS implícito, «LDAP sin cifrado: StartTLS no anunciado» (Medium). El hallazgo de Nuclei `ldap-anonymous-login-detect` comparte identidad con el primero y su comando de verificación pasa a ser `ldap-rootdse`: la plantilla actual exige StartTLS y no reproduce en servidores que no lo soportan.
 - Nmap: `ssl_tls_surface` y `vulners_cvss` usan los servicios abiertos del perfil base (TLS en cualquier puerto, servicios con producto/versión como SSH o MySQL) en lugar de listas fijas, con `--script-timeout`. Si el perfil base no encontró servicios aplicables, se omiten con motivo registrado.
 
-## Unreleased — Versiones v2, reprueba y exportaciones (2026-11-24)
+### Versiones v2, reprueba y exportaciones (2026-11-24)
 
 - Versiones: extractores de contenido y hashes SHA-1 de RetireJS sobre el JavaScript servido (p. ej. Next.js en su chunk principal, antes no detectado), source maps del mismo origen (rutas pnpm/yarn y `sourcesContent`) y lockfiles publicados (`package-lock.json` sin dependencias de desarrollo; `yarn.lock` solo para dependencias de ejecución de `package.json`). El nombre de archivo queda como pista de reconocimiento. Versiones de pre-lanzamiento no se comparan con rangos.
 - CISA KEV en el catálogo local: un aviso explotado activamente eleva la prioridad del resumen de componente (máximo High) y se cita en evidencia y remediación.
@@ -124,7 +132,14 @@ Precisión de detección, Daily histórico y web informativa. Notas completas en
 - Ciclo de vida: en escaneos parciales, un hallazgo ausente pasa a NOT_SEEN si todos los modulos/herramientas que lo produjeron terminaron completos (sin timeout ni error); antes cualquier timeout lo mantenia ACTIVE indefinidamente (52 de 60 ejecuciones recientes eran parciales). La cobertura registra `completed_sources`.
 - Pruebas: `tests/test_false_positive_controls.py` y validacion en loopback `tools/validate_false_positives.py` (SPA catch-all, debug 404, WAF por extension y archivos reales).
 
-## Unreleased — Potencia de motores externos (2026-11-20)
+## [22.5.0] - 2026-11-05
+
+- Daily: grafica inicial de hallazgos vigentes, con selector independiente de observaciones diarias.
+- Catalogo local con rangos de RetireJS, avisos oficiales de PHP y Apache, y ciclos de soporte de endoflife.date.
+- Auditoria de componentes con version exacta en headers, JS, WhatWeb/Wappy y Nmap; hallazgos separados del recon.
+- Actualizacion semanal acotada, cache offline, hashes y referencias; distincion entre EOL, correlacion de version y validacion funcional.
+
+### Potencia de motores externos (2026-11-20)
 
 - ZAP: alertas paginadas por riesgo (High→Info) y tope por defecto 2000; antes el tope de 250 se llenaba con instancias pasivas/informativas y descartaba las alertas del escaneo activo (IDs mas altos).
 - ZAP: escaneo activo sobre todo el contexto del origen; antes solo atacaba el subarbol de la URL objetivo (p. ej. `/app/login`), dejando `/api` y rutas hermanas sin cobertura activa.
@@ -141,26 +156,13 @@ Precisión de detección, Daily histórico y web informativa. Notas completas en
 - FFUF: se registran `ffuf_raw_results` y `ffuf_results_truncated` cuando los resultados superan `MAX_FFUF_RECON_HITS`; antes el recorte era silencioso.
 - Suite de pruebas en verde (236): tests alineados con contratos vigentes (SSRF diferencial con control, CVSS localizado, topes de recon de 10000, perfiles multiples de Nmap/Nuclei con listas `-l`, `ScanLimits` real); la comprobacion del exportador privado se omite de forma explicita solo en el workspace privado.
 
-## Unreleased — DAST precision and analyst triage
+### Precisión DAST y triaje del analista
 
-- Independent baseline replay for internal and external XSS, SQLi and traversal alerts; retain inconclusive results outside confirmed findings.
-- Replace generic ODBC/database keyword evidence with repeatable explicit SQL error signatures; paired boolean and time controls.
-- Bounded same-origin JavaScript/source-map reconnaissance with redacted credential candidates in Daily.
-- Endpoint-scoped discard/restore decisions persisted by the local Daily viewer, import/export and browser fallback.
-- Preserve historical unvalidated alerts for revalidation instead of labelling every alert validated.
-
-# Changelog de Scan Titan
-
-Este archivo registra los cambios funcionales verificables de cada version.
-
-Las versiones `21.3.2` y `21.3.3` documentan iteraciones locales verificadas que se consolidaron en `22.0.0`; no se publicaron como tags independientes.
-
-## [22.5.0] - 2026-11-05
-
-- Daily: grafica inicial de hallazgos vigentes, con selector independiente de observaciones diarias.
-- Catalogo local con rangos de RetireJS, avisos oficiales de PHP y Apache, y ciclos de soporte de endoflife.date.
-- Auditoria de componentes con version exacta en headers, JS, WhatWeb/Wappy y Nmap; hallazgos separados del recon.
-- Actualizacion semanal acotada, cache offline, hashes y referencias; distincion entre EOL, correlacion de version y validacion funcional.
+- Reproducción independiente con línea base de las alertas XSS, SQLi y traversal internas y externas; los resultados inconclusos quedan fuera de los hallazgos confirmados.
+- Sustitución de la evidencia genérica por palabras clave de ODBC/base de datos por firmas explícitas y repetibles de error SQL; controles booleanos y de tiempo pareados.
+- Reconocimiento acotado de JavaScript y source maps del mismo origen, con candidatos a credenciales redactados en el Daily.
+- Decisiones de descartar/restaurar por endpoint, persistidas por el visor local del Daily, con importación/exportación y alternativa en el navegador.
+- Las alertas históricas sin validar se conservan para revalidación en lugar de marcarlas todas como validadas.
 
 ## [22.4.1] - 2026-10-23
 
@@ -179,7 +181,7 @@ Las versiones `21.3.2` y `21.3.3` documentan iteraciones locales verificadas que
 - Salida y cobertura de cada herramienta en la observabilidad existente, sin promover recon a vulnerabilidades.
 - Guia de validacion manual basica con sqlmap y XSSer, sin automatizar pruebas intrusivas.
 
-## Actualizaciones del monitor - 2026-10-16
+### Monitor (2026-10-16)
 
 - Monitor modernizado con CustomTkinter, iconos vectoriales, tarjetas y distribucion adaptable con desplazamiento.
 - Graficas en tiempo real de actividad HTTP interna y CPU/RAM del arbol de Scan Titan; distribucion de severidades.
@@ -267,55 +269,3 @@ Las versiones `21.3.2` y `21.3.3` documentan iteraciones locales verificadas que
 ### Justificacion del salto mayor
 
 - `22.0.0` conserva la continuidad desde `21.3.3` y representa un cambio conjunto de posicionamiento, ecosistema y politica de ejecucion; usar v2 o v3 seria una regresion numerica.
-
-## [21.3.3] - 2026-09-08
-
-### Motor adaptativo WAF
-
-- Nuevo cortacircuito compartido para LFI y XSS basado en codigo HTTP, tamano, tipo de contenido, huella normalizada, cabeceras y marcadores de bloqueo.
-- Seis respuestas WAF equivalentes detienen el modulo antes de consumir el resto del presupuesto.
-- Ocho respuestas negativas equivalentes detienen solamente el endpoint/parametro afectado; los demas candidatos conservan cobertura.
-- Las firmas eliminan payloads reflejados e identificadores dinamicos antes de comparar el cuerpo, evitando que un Ray ID o Incident ID diferente oculte una pagina de bloqueo repetida.
-- La concurrencia de LFI/XSS se limita a ocho trabajadores para reducir solicitudes que ya estaban en vuelo al activarse el cortacircuito.
-- Los umbrales son configurables mediante `adaptive_waf_block_threshold` y `adaptive_plateau_threshold`.
-- La razon del corte se conserva en telemetria, contexto de reconocimiento y la nueva columna `Cortes Adaptativos`.
-
-### Validacion
-
-- Regresiones para WAF repetido en XSS y LFI, pagina estable equivalente al control, proveedor WAF y limites de solicitudes en vuelo.
-
-## [21.3.2] - 2026-09-08
-
-### Rendimiento
-
-- LFI deja de completar 10,000 combinaciones ciegas en el perfil zero-touch. Prioriza parametros observados relacionados con archivos y rutas; si no existen, usa una muestra de alta senal.
-- XSS incorpora dos etapas: marcador inocuo de reflexion y escalamiento de payloads solo sobre entradas reflejadas.
-- El presupuesto zero-touch queda limitado a 1,200 pruebas para LFI, 1,200 para XSS y 240 para `client_side`.
-- LFI y XSS tienen un limite de 45 minutos por modulo; `client_side`, 20 minutos. El modo `--full` conserva sus limites exhaustivos y sin timeout duro.
-- `client_side` reutiliza el resultado del modulo XSS y evita repetir una segunda corrida reflejada de hasta 10,000 payloads.
-- Los casos de prueba se distribuyen round-robin entre parametros para impedir que el primer parametro consuma todo el presupuesto.
-
-### Calidad y observabilidad
-
-- LFI registra modo, entradas, pruebas planeadas, pruebas terminadas y hallazgos en el contexto de reconocimiento.
-- XSS registra entradas evaluadas, entradas reflejadas, payloads enviados, pruebas terminadas y hallazgos.
-- Se agregaron regresiones para descarte XSS sin reflexion, escalamiento XSS reflejado, fallback LFI de alta senal y presupuestos zero-touch/deep.
-
-### Compatibilidad
-
-- Se mantienen los esquemas de runtime y reportes existentes.
-- Las ejecuciones ya iniciadas conservan el codigo cargado en memoria; deben finalizarse y reiniciarse para usar esta version.
-
-## [21.3.1] - 2026-09-07
-
-### Observabilidad
-
-- Los modulos asincronos usan un grupo fijo de hasta 20 trabajadores en lugar de crear una tarea por payload.
-- La telemetria informa solicitudes terminadas, activas, en espera y tiempo desde la ultima respuesta.
-- El monitor marca como desactualizado un estado `running` sin actividad reciente y resuelve correctamente la carpeta de runtime de cada copia.
-- La finalizacion ordenada interrumpe colas y pausas pendientes antes de generar los reportes disponibles.
-
-[22.1.1]: https://github.com/RogerF5-Security/Scan-Titan/releases/tag/v22.1.1
-[22.1.0]: https://github.com/RogerF5-Security/Scan-Titan/releases/tag/v22.1.0
-[22.0.1]: https://github.com/RogerF5-Security/Scan-Titan/releases/tag/v22.0.1
-[22.0.0]: https://github.com/RogerF5-Security/Scan-Titan/releases/tag/v22.0.0
