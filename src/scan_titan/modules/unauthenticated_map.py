@@ -145,7 +145,7 @@ class UnauthenticatedMapModule(VulnerabilityModule):
             records.append(record)
             records_by_path[path] = record
 
-        await self._run_bounded(candidates, probe)
+        await self._run_bounded(candidates, probe, should_stop=ctx.should_stop)
 
         directory_records = await self._crawl_directory_indexes(ctx, records_by_path)
         records.extend(directory_records)
@@ -165,8 +165,10 @@ class UnauthenticatedMapModule(VulnerabilityModule):
         candidates.extend(self._path(value) for value in raw_paths[:budget])
         return list(dict.fromkeys(path for path in candidates if path))[: budget + len(self.DEFAULT_PATHS)]
 
-    async def _run_bounded(self, items: list[str], worker: Any) -> None:
-        await run_bounded(items, worker, limit=self.MAX_WORKERS)
+    async def _run_bounded(self, items: list[str], worker: Any, should_stop: Any = None) -> None:
+        # should_stop permite cortar el barrido al agotarse el plazo del modulo;
+        # los registros ya acumulados se convierten en hallazgos despues del bucle.
+        await run_bounded(items, worker, limit=self.MAX_WORKERS, should_stop=should_stop)
 
     async def _crawl_directory_indexes(
         self,

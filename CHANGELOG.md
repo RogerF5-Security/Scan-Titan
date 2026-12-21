@@ -4,6 +4,13 @@ Este archivo registra los cambios funcionales verificables de cada versión, de 
 
 ## [Sin publicar]
 
+### Detección de bloqueo por WAF y bypass coordinado (2026-12-21)
+
+- Cobertura honesta: si la raíz del objetivo responde con un código de bloqueo (403/406/429…) **y** una huella de WAF, el sondeo de salud marca el estado `blocked` en vez de `observed`. El escaneo sigue (por si el WAF deja pasar algo), pero la cobertura se marca incompleta, así que la ausencia de hallazgos no da el objetivo por limpio, y la consola avisa de que la aplicación de origen queda detrás del WAF. Caso real: portal, tickets y tickets-dev de boipseg devolvían 403 de SafeLine desde la primera petición y el informe no lo reflejaba.
+- Huella de SafeLine (Chaitin): se detecta por la cookie `sl-session`, por la cabecera `x-safeline-id` y por marcadores de cuerpo (`safeline`, `chaitin`). Antes no estaba en el catálogo de WAF.
+- Bypass **coordinado** (no evasión): nueva sección `engagement.authorization_header` (nombre + valor) que se añade a las cabeceras de la sesión del escaneo. Solo surte efecto si el administrador del WAF crea una regla de allowlist para esa cabecera; sin esa regla es inerte. Permite auditar la aplicación de origen sin que el WAF corte cada petición. Vacío por defecto.
+- `unauthenticated_map`: su barrido ahora consulta `should_stop()`, así que al agotar el plazo del módulo conserva los registros ya obtenidos en vez de perderlos por la cancelación (mismo arreglo que `injection`, `authorization` y `path_discovery`).
+
 ### Módulos que agotan su tiempo conservan lo encontrado (2026-12-17)
 
 - Motor: cuando un módulo llegaba a su timeout, `asyncio.wait_for` lo cancelaba y se descartaban todos los hallazgos que ya había acumulado. En los objetivos lentos o con límite de peticiones, `injection`, `authorization` y `path_discovery` agotaban su tiempo a diario y su trabajo se perdía entero. Ahora cada módulo recibe un plazo blando (el timeout menos un margen del 10 %, entre 1 y 120 s). Al alcanzarlo, `ScanContext.should_stop()` devuelve verdadero, el módulo deja de lanzar pruebas y entrega lo encontrado. El timeout duro sigue como red de seguridad.
