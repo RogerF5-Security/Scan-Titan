@@ -97,6 +97,7 @@ from resource_monitor import ProcessTreeSampler
 from session_manager import SessionManager
 from finding_triage import is_discarded, load_decisions
 from modules.injection_validation import InjectionValidator
+from modules.adaptive_guard import AdaptiveResponseGuard
 from modules.soft_not_found import SoftNotFoundOracle
 from ssh_audit import NmapSSHAuditor
 from network_audit import NmapNetworkAuditor
@@ -1691,6 +1692,16 @@ class RuntimeConfig:
         self.scope_guard = ScopeGuard.from_patterns(
             authorized, extra_excludes=list(scope_cfg.get("exclude", []) or [])
         )
+        # Bypass COORDINADO del WAF (no es evasion). Solo surte efecto si el
+        # administrador del WAF crea una regla de allowlist para esta cabecera:
+        # sin la cooperacion del defensor, la cabecera es inerte. Permite auditar
+        # la aplicacion de origen sin que el WAF corte cada peticion del escaner.
+        eng_cfg = config_data.get("engagement", {}) if isinstance(config_data.get("engagement"), dict) else {}
+        header_cfg = (eng_cfg.get("authorization_header", {})
+                      if isinstance(eng_cfg.get("authorization_header"), dict) else {})
+        header_name = str(header_cfg.get("name", "") or "").strip()
+        header_value = str(header_cfg.get("value", "") or "").strip()
+        self.engagement_headers = {header_name: header_value} if header_name and header_value else {}
         self.resume = bool(getattr(args, "resume", False))
         self.timeout = float(
             args.timeout
@@ -8359,6 +8370,19 @@ class ScanTitan:
                 if 300 <= status < 400:
                     headers = getattr(resp, "headers", {}) or {}
                     location = next((str(v) for k, v in headers.items() if str(k).lower() == "location"), "")
+                # Deteccion de bloqueo perimetral: si la raiz ya responde con un
+                # codigo de bloqueo Y una huella de WAF, el escaner esta siendo
+                # filtrado. Se devuelve la respuesta (los modulos siguen, por si el
+                # WAF deja pasar algo), pero el estado marca la cobertura como no
+                # fiable para no dar por limpio lo que no se pudo probar.
+                vendor = AdaptiveResponseGuard.detect_waf_vendor(resp)
+                blocked = AdaptiveResponseGuard.looks_blocked(resp, vendor)
+                if blocked and status >= 400:
+                    return resp, {
+                        "state": "blocked", "url": url, "attempts": attempts,
+                        "warmed_up": attempts > 1, "status": status, "location": location,
+                        "waf_vendor": vendor or "proteccion perimetral no identificada",
+                    }
                 return resp, {
                     "state": "observed", "url": url, "attempts": attempts,
                     "warmed_up": attempts > 1, "status": status, "location": location,
@@ -8420,19 +8444,22 @@ class ScanTitan:
             runtime_control=self.config.runtime_control,
         )
         connector = aiohttp.TCPConnector(limit=25, limit_per_host=20, ttl_dns_cache=300)
+        session_headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0 Safari/537.36 ScanTitan/18"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/json,text/plain,*/*;q=0.8",
+            "Accept-Encoding": "gzip, deflate",
+            "Accept-Language": "en-US,en;q=0.9,es;q=0.8",
+        }
+        # Cabecera de autorizacion del engagement (allowlist pactada con el WAF).
+        session_headers.update(getattr(self.config, "engagement_headers", {}) or {})
         async with aiohttp.ClientSession(
             connector=connector,
             cookie_jar=aiohttp.DummyCookieJar(),
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/124.0 Safari/537.36 ScanTitan/18"
-                ),
-                "Accept": "text/html,application/xhtml+xml,application/json,text/plain,*/*;q=0.8",
-                "Accept-Encoding": "gzip, deflate",
-                "Accept-Language": "en-US,en;q=0.9,es;q=0.8",
-            },
+            headers=session_headers,
             trust_env=True,
         ) as session, SessionManager(
             target.url, self.config.policy.auth_profiles, timeout=self.config.timeout,
@@ -8511,7 +8538,18 @@ class ScanTitan:
                     f"Objetivo respondio tras {health['attempts']} intento(s) "
                     f"(posible arranque en frio): {target.display}"
                 )
-            if health['state'] != 'observed':
+            if health['state'] == 'blocked':
+                aviso = (
+                    f"AVISO: {target.display} bloquea al escaner desde la raiz "
+                    f"(HTTP {health.get('status')}, WAF={health.get('waf_vendor')}). "
+                    f"La aplicacion de origen queda detras del WAF: la ausencia de "
+                    f"hallazgos NO significa que este limpia. Para auditar el origen, "
+                    f"coordine una regla de allowlist en el WAF (por IP o cabecera de "
+                    f"autorizacion del engagement) y repita el escaneo."
+                )
+                Console.warn(aviso)
+                self.telemetry.state['last_warning'] = aviso
+            elif health['state'] != 'observed':
                 aviso = (
                     f"AVISO: {target.display} no respondio de forma fiable "
                     f"(estado={health['state']}, intentos={health['attempts']}, "
@@ -8604,7 +8642,7 @@ class ScanTitan:
                       or any(item.get('state') in {'partial', 'error', 'timeout', 'dependency_missing'}
                              for item in recon.get('service_access', []))
                       or any(item.get('state') in {'partial', 'error', 'incomplete_xml'} for item in recon.get('smb_nse', []))
-                      or recon.get('http_availability', {}).get('state') == 'unreachable')
+                      or recon.get('http_availability', {}).get('state') in {'unreachable', 'blocked'})
         coverage.update({'target': target.display, 'scanner': SCAN_VERSION,
                          'evidence_file': str(coverage_path),
                          'execution_state': 'partial' if incomplete else 'finished',

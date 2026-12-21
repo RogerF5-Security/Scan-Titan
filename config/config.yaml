@@ -2,6 +2,17 @@ authorization:
   acknowledged: true
   note: "Set true only for assets you own or are explicitly authorized to test."
 
+engagement:
+  # Bypass COORDINADO del WAF (no es evasion). Esta cabecera solo surte efecto
+  # si el administrador del WAF crea una regla de allowlist que la reconozca;
+  # sin esa regla la cabecera es inerte. Sirve para auditar la aplicacion de
+  # origen cuando el WAF (p. ej. SafeLine) corta cada peticion del escaner.
+  # Pacte el nombre y un valor-secreto con quien opera el WAF y rellene ambos.
+  # Alternativa preferible cuando sea posible: allowlist por IP de origen.
+  authorization_header:
+    name: ""
+    value: ""
+
 scan:
   profile: zero-touch
   targets: []
